@@ -1,0 +1,12 @@
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/aqueue",
+  "moonbitlang/async/socket",
+  "moonbitlang/core/json",
+  "yiii0012/mooniperf/ctl",
+  "yiii0012/mooniperf/stats",
+  "yiii0012/mooniperf/report",
+  "yiii0012/mooniperf/wire",
+}
+
+supported_targets = "+native"

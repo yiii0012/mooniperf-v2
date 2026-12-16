@@ -1,0 +1,17 @@
+# MoonBit build output
+target/
+_build/
+.mooncakes/
+.moon-lock
+pkg.generated.mbti
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+
+# Local test artifacts
+*.log
