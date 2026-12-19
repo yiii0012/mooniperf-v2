@@ -1,10 +1,8 @@
 /// mooniperf client: speaks the iperf3 wire protocol, drives the measured
 /// phase, prints iperf3-style interval/summary output or a `-J` JSON @report.
 ///
-/// Task/queue layout (single-consumer discipline):
-///   data tasks --CMsg--> reporter task --RMsg--> control task (this body)
-/// The reporter is the only consumer of the data queue; the control task
-/// only consumes the small report queue, so counters never split.
+/// Data tasks update per-stream counters on the event loop. The reporter
+/// samples those counters and freezes the measurement before result exchange.
 ///
 /// Ordering note: the client closes its data sockets right *before* sending
 /// TEST_END. iperf3 closes them slightly later; closing first makes the
@@ -13,7 +11,7 @@
 
 ///|
 /// Version string announced in parameters and reports.
-pub const VERSION : String = "mooniperf 0.1.9"
+pub const VERSION : String = "mooniperf 0.1.10"
 
 ///|
 pub(all) struct ClientConfig {
@@ -53,25 +51,19 @@ priv struct CStats {
   bytes : Map[Int32, Int64]
   packets : Map[Int32, Int64]
   jitter : Map[Int32, Double]
-  done : Map[Int32, Bool]
 }
 
 ///|
 fn CStats::new() -> CStats {
-  { bytes: Map([]), packets: Map([]), jitter: Map([]), done: Map([]), }
+  { bytes: Map([]), packets: Map([]), jitter: Map([]), }
 }
 
 ///|
-/// Per-stream snapshot at the last interval boundary.
-priv struct LastSnap {
-  t_ms : Int64
-  bytes : Int64
-  packets : Int64
-}
-
-///|
-fn LastSnap::new(t_ms : Int64, bytes : Int64, packets : Int64) -> LastSnap {
-  { t_ms, bytes, packets, }
+/// Live counters for one data task. Reads and writes run on the same event loop.
+priv struct ClientStream {
+  counts : @stats.TransferCounter
+  mut jitter : Double
+  mut finished_at : Int64?
 }
 
 ///|
@@ -83,46 +75,6 @@ priv struct IRecord {
   bytes : Int64
   packets : Int64
   omitted : Bool
-}
-
-///|
-/// data tasks -> reporter task.
-priv enum CMsg {
-  Prog(Int32, Int64, Int64)
-  UdpProg(Int32, Int64, Int64, Double)
-  Done(Int32)
-}
-
-///|
-/// Cumulative byte/packet counters captured at the end of the -O warm-up
-/// window. Post-omit totals = final - base. All-zero when -O is 0, so the
-/// subtraction is a no-op for tests without a warm-up phase (matches iperf3's
-/// `iperf_reset_stats` semantics: the summary reports only the measured window).
-priv struct OmitBase {
-  bytes : Map[Int32, Int64]
-  packets : Map[Int32, Int64]
-}
-
-///|
-fn OmitBase::new() -> OmitBase {
-  { bytes: Map([]), packets: Map([]), }
-}
-
-///|
-fn OmitBase::bytes_of(self : OmitBase, id : Int32) -> Int64 {
-  mget64(self.bytes, id, 0L)
-}
-
-///|
-fn OmitBase::packets_of(self : OmitBase, id : Int32) -> Int64 {
-  mget64(self.packets, id, 0L)
-}
-
-///|
-/// reporter task -> control task.
-priv enum RMsg {
-  Final(CStats, OmitBase)
-  Intervals(Array[IRecord])
 }
 
 ///|
@@ -199,13 +151,19 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
   // When -n or -k is active, cfg.time is 0 (no time cap), so keep a 24h
   // safety deadline instead of expiring immediately at t0.
   let effective_time = if cfg.time > 0 { cfg.time } else { 86400 }
-  let deadline = t0 + (cfg.omit + effective_time).to_int64() * 1000L
   let omit_end = t0 + cfg.omit.to_int64() * 1000L
+  let deadline = omit_end + effective_time.to_int64() * 1000L
   // Each sender has its own share of the transfer limits.
   let per_stream_bytes = split_limit(cfg.num_bytes, cfg.parallel)
-  let st = CStats::new()
-  let q : @aqueue.Queue[CMsg] = @aqueue.Queue(kind=@aqueue.Kind::Unbounded)
-  let rq : @async.Queue[RMsg] = @aqueue.Queue(kind=@aqueue.Kind::Unbounded)
+  let live : Map[Int32, ClientStream] = Map([])
+  let stream_count = if cfg.udp { 1 } else { streams.length() }
+  for index in 0..<stream_count {
+    live[@ctl.stream_id(index + 1)] = {
+      counts: @stats.TransferCounter::new(omit_end),
+      jitter: 0.0,
+      finished_at: None,
+    }
+  }
   // Effective send target: -b not given -> UDP 1 Mbit/s / TCP unlimited;
   // -b 0 -> unlimited; -b >0 paces both UDP and TCP.
   let br = send_bitrate(cfg.bandwidth, cfg.udp)
@@ -217,20 +175,19 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
           if cfg.reverse {
             spawn_udp_receiver(
               g,
-              q,
+              live[1],
               ds,
-              1,
               blksize,
               params.udp_counters_64bit == 1,
               omit_end,
+              deadline,
             )
           } else {
             spawn_udp_sender(
               g,
-              q,
+              live[1],
               ds,
               addr,
-              1,
               blksize,
               br,
               t0,
@@ -247,13 +204,12 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
         let c = streams[i]
         let id = @ctl.stream_id(i + 1)
         if cfg.reverse {
-          spawn_tcp_receiver(g, q, c, id, blksize)
+          spawn_tcp_receiver(g, live[id], c, blksize, deadline)
         } else {
           spawn_tcp_sender(
             g,
-            q,
+            live[id],
             c,
-            id,
             t0,
             deadline,
             blksize,
@@ -265,38 +221,10 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
         i += 1
       }
     }
-    // --- reporter: the single consumer of the data queue ---
-    g.spawn_bg(
-      () => reporter_loop(q, rq, cfg, t0, deadline, omit_end),
-      no_wait=true,
+    let (st, intervals, end_t) = reporter_loop(
+      live, cfg, t0, deadline, omit_end,
     )
-    // --- control task waits for the reporter's final report ---
-    let mut intervals : Array[IRecord] = []
-    let mut final_seen = false
-    let omit_base = OmitBase::new()
-    while !final_seen && @async.now() < deadline + 5000L {
-      @async.sleep(50)
-      while true {
-        let r = rq.try_get() catch { _ => None }
-        match r {
-          Some(RMsg::Final(s, ob)) => {
-            copy_stats(s, st)
-            for id in ob.bytes.keys() {
-              omit_base.bytes[id] = mget64(ob.bytes, id, 0L)
-            }
-            for id in ob.packets.keys() {
-              omit_base.packets[id] = mget64(ob.packets, id, 0L)
-            }
-            final_seen = true
-          }
-          Some(RMsg::Intervals(recs)) => intervals = recs
-          None => break
-        }
-      }
-      if final_seen {
-        break
-      }
-    }
+    let seconds = (end_t - omit_end).max(0L).to_double() / 1000.0
     // --- close data sockets, then TEST_END ---
     cleanup_streams(streams, udp_sock)
     @wire.write_state(conn, @ctl.TEST_END)
@@ -304,7 +232,7 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
     let code2 = if !expect_state(conn, @ctl.EXCHANGE_RESULTS, cfg.json) {
       1
     } else {
-      @wire.write_json_msg(conn, client_results(cfg, st, t0, omit_base).to_json())
+      @wire.write_json_msg(conn, client_results(cfg, st, seconds).to_json())
       let server_results = match @wire.read_json_msg(conn) {
         Some(j) => @ctl.Results::from_json(j)
         None => {
@@ -316,13 +244,12 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
         conn.close()
         1
       } else {
-        let end_t = @async.now()
         if cfg.json {
           println(
-            build_json_report(cfg, st, intervals, server_results, t0, end_t, omit_base).stringify(),
+            build_json_report(cfg, st, intervals, server_results, seconds).stringify(),
           )
         } else {
-          print_final(cfg, st, server_results, t0, end_t, omit_base)
+          print_final(cfg, st, server_results, seconds)
           // --get-server-output: surface the server's own summary after
           // ours, like iperf3 does (in -J mode it rides inside the report).
           if cfg.get_server_output && server_results.server_output_text != "" {
@@ -518,85 +445,21 @@ async fn expect_state(conn : @socket.Tcp, want : Int32, json : Bool) -> Bool {
 }
 
 ///|
-/// Absorb a data message into the stats maps.
-fn absorb(msg : CMsg, st : CStats) -> Unit {
-  match msg {
-    CMsg::Prog(id, b, pk) => {
-      st.bytes[id] = b
-      st.packets[id] = pk
-    }
-    CMsg::UdpProg(id, b, pk, j) => {
-      st.bytes[id] = b
-      st.packets[id] = pk
-      st.jitter[id] = j
-    }
-    CMsg::Done(id) => st.done[id] = true
-  }
-  ()
-}
-
-///|
-fn drain(q : @aqueue.Queue[CMsg], st : CStats) -> Unit {
-  while true {
-    let r = q.try_get() catch { _ => None }
-    match r {
-      Some(msg) => absorb(msg, st)
-      None => break
-    }
-  }
-  ()
-}
-
-///|
-fn copy_stats(src : CStats, dst : CStats) -> Unit {
-  for id in src.bytes.keys() {
-    dst.bytes[id] = mget64(src.bytes, id, 0L)
-  }
-  for id in src.packets.keys() {
-    dst.packets[id] = mget64(src.packets, id, 0L)
-  }
-  for id in src.jitter.keys() {
-    dst.jitter[id] = mgetd(src.jitter, id, 0.0)
-  }
-  ()
-}
-
-///|
 fn total_bytes(st : CStats) -> Int64 {
-  let mut t : Int64 = 0L
-  for id in st.bytes.keys() {
-    t += mget64(st.bytes, id, 0L)
+  let mut total = 0L
+  for bytes in st.bytes.values() {
+    total += bytes
   }
-  t
-}
-
-///|
-/// Sum of the warm-up byte baselines across all streams.
-fn total_omit_bytes(omit_base : OmitBase) -> Int64 {
-  let mut t : Int64 = 0L
-  for id in omit_base.bytes.keys() {
-    t += mget64(omit_base.bytes, id, 0L)
-  }
-  t
+  total
 }
 
 ///|
 fn total_packets(st : CStats) -> Int64 {
-  let mut t : Int64 = 0L
-  for id in st.packets.keys() {
-    t += mget64(st.packets, id, 0L)
+  let mut total = 0L
+  for packets in st.packets.values() {
+    total += packets
   }
-  t
-}
-
-///|
-/// Sum of the warm-up packet baselines across all streams.
-fn total_omit_packets(omit_base : OmitBase) -> Int64 {
-  let mut t : Int64 = 0L
-  for id in omit_base.packets.keys() {
-    t += mget64(omit_base.packets, id, 0L)
-  }
-  t
+  total
 }
 
 ///|
@@ -619,9 +482,8 @@ fn cleanup_streams(
 /// time-driven block pacing when `-b > 0` is set (iperf3 paces TCP too).
 fn spawn_tcp_sender(
   g : @async.TaskGroup[Int32],
-  q : @aqueue.Queue[CMsg],
+  stream : ClientStream,
   c : @socket.Tcp,
-  id : Int32,
   t0 : Int64,
   deadline : Int64,
   blksize : Int32,
@@ -632,42 +494,29 @@ fn spawn_tcp_sender(
   g.spawn_bg(
     () => {
       let pattern = @ctl.make_payload(blksize)
-      let mut sent : Int64 = 0L
-      let mut blocks : Int64 = 0L
-      let mut last = @async.now()
-      while @async.now() < deadline {
-        if byte_limit > 0L && sent >= byte_limit {
+      let counts = stream.counts
+      while true {
+        let now = @async.now()
+        if now >= deadline {
           break
         }
-        if block_limit is Some(limit) && blocks >= limit {
+        if byte_limit > 0L && counts.bytes >= byte_limit {
           break
         }
-        // Paced mode: send whatever the schedule allows right now, then
-        // sleep 1 ms and re-check (same scheme as the UDP sender).
+        if block_limit is Some(limit) && counts.packets >= limit {
+          break
+        }
         if bitrate > 0L {
-          let elapsed = @async.now() - t0 + 1L
-          let target = @stats.target_datagrams(elapsed, bitrate, blksize)
-          if blocks >= target {
+          let target = @stats.target_datagrams(now - t0 + 1L, bitrate, blksize)
+          if counts.warmup_packets + counts.packets >= target {
             @async.sleep(1)
-            let now = @async.now()
-            if now - last > 50L {
-              q.put(CMsg::Prog(id, sent, blocks))
-              last = now
-            }
             continue
           }
         }
         c.write(pattern)
-        sent += blksize.to_int64()
-        blocks += 1L
-        let now = @async.now()
-        if now - last > 50L {
-          q.put(CMsg::Prog(id, sent, blocks))
-          last = now
-        }
+        counts.record(now, blksize.to_int64(), 1L)
       }
-      q.put(CMsg::Prog(id, sent, blocks))
-      q.put(CMsg::Done(id))
+      stream.finished_at = Some(@async.now())
     },
     no_wait=true,
   )
@@ -675,33 +524,25 @@ fn spawn_tcp_sender(
 }
 
 ///|
-/// TCP receiver (reverse mode): count until EOF.
 fn spawn_tcp_receiver(
   g : @async.TaskGroup[Int32],
-  q : @aqueue.Queue[CMsg],
+  stream : ClientStream,
   c : @socket.Tcp,
-  id : Int32,
   blksize : Int32,
+  deadline : Int64,
 ) -> Unit {
   g.spawn_bg(
     () => {
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'\x00')
-      let mut total : Int64 = 0L
-      let mut last = @async.now()
       while true {
         let n = c.read(buf, max_len=blksize)
-        if n <= 0 {
+        let now = @async.now()
+        if n <= 0 || now >= deadline {
           break
         }
-        total += n.to_int64()
-        let now = @async.now()
-        if now - last > 50L {
-          q.put(CMsg::Prog(id, total, 0L))
-          last = now
-        }
+        stream.counts.record(now, n.to_int64(), 0L)
       }
-      q.put(CMsg::Prog(id, total, 0L))
-      q.put(CMsg::Done(id))
+      stream.finished_at = Some(@async.now())
     },
     no_wait=true,
   )
@@ -709,16 +550,13 @@ fn spawn_tcp_receiver(
 }
 
 ///|
-/// UDP sender (forward mode): time-driven pacing towards the target bitrate.
-/// `bitrate <= 0` means unlimited (`-b 0`): no pacing cap, burst straight
-/// through. Uses an unconnected socket with sendto (connected UDP datagrams
-/// are not reliably delivered on the Windows event loop).
+/// The wire sequence and pacing include all datagrams. Only the measured
+/// window consumes the byte/block quota or contributes to the result.
 fn spawn_udp_sender(
   g : @async.TaskGroup[Int32],
-  q : @aqueue.Queue[CMsg],
+  stream : ClientStream,
   ds : @socket.UdpServer,
   dst : @socket.Addr,
-  id : Int32,
   blksize : Int32,
   bitrate : Int64,
   t0 : Int64,
@@ -729,37 +567,26 @@ fn spawn_udp_sender(
   g.spawn_bg(
     () => {
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'x')
-      let mut sent : Int64 = 0L
-      let mut pcount : Int64 = 0L
-      let mut last = @async.now()
+      let counts = stream.counts
+      let mut sequence = 0L
       while @async.now() < deadline {
-        if byte_limit > 0L && sent >= byte_limit {
-          break
-        }
-        if block_limit > 0L && pcount >= block_limit {
-          break
-        }
-        // Send whatever the pacing schedule allows right now; at low rates
-        // this is one datagram per interval, at high rates a small burst.
-        // Unlimited mode has no cap (the 1 MiB burst just repeats).
         let elapsed = @async.now() - t0 + 1L
         let target = if bitrate > 0L {
           @stats.target_datagrams(elapsed, bitrate, blksize)
         } else {
-          pcount + 1048576L
+          sequence + 1048576L
         }
-        while pcount < target && @async.now() < deadline {
-          if byte_limit > 0L && sent >= byte_limit {
+        while sequence < target {
+          let now = @async.now()
+          if now >= deadline {
             break
           }
-          if block_limit > 0L && pcount >= block_limit {
-            break
+          if (byte_limit > 0L && counts.bytes >= byte_limit) ||
+            (block_limit > 0L && counts.packets >= block_limit) {
+            stream.finished_at = Some(now)
+            return
           }
-          // Stamp and send first; only advance pcount/sent on success so a
-          // failed sendto does not inflate the reported throughput or create
-          // a sequence-number gap that the receiver would count as a loss.
-          let next_pcount = pcount + 1L
-          @ctl.stamp_datagram(buf, @async.now(), next_pcount)
+          @ctl.stamp_datagram(buf, now, sequence + 1L)
           let ok = try {
             ds.sendto(Bytes::from_array(buf), dst)
             true
@@ -769,18 +596,12 @@ fn spawn_udp_sender(
           if !ok {
             break
           }
-          pcount = next_pcount
-          sent += blksize.to_int64()
+          sequence += 1L
+          counts.record(now, blksize.to_int64(), 1L)
         }
         @async.sleep(1)
-        let now = @async.now()
-        if now - last > 50L {
-          q.put(CMsg::Prog(id, sent, pcount))
-          last = now
-        }
       }
-      q.put(CMsg::Prog(id, sent, pcount))
-      q.put(CMsg::Done(id))
+      stream.finished_at = Some(@async.now())
     },
     no_wait=true,
   )
@@ -788,15 +609,14 @@ fn spawn_udp_sender(
 }
 
 ///|
-/// UDP receiver (reverse mode): feed the RFC 1889 estimator.
 fn spawn_udp_receiver(
   g : @async.TaskGroup[Int32],
-  q : @aqueue.Queue[CMsg],
+  stream : ClientStream,
   ds : @socket.UdpServer,
-  id : Int32,
   blksize : Int32,
   counters64 : Bool,
   omit_end : Int64,
+  deadline : Int64,
 ) -> Unit {
   g.spawn_bg(
     () => {
@@ -807,44 +627,28 @@ fn spawn_udp_receiver(
       } else {
         @ctl.DATAGRAM_HEADER_SIZE
       }
-      let mut last = @async.now()
       while true {
         let (n, _) = ds.recvfrom(buf, max_len=blksize)
-        if n <= 0 {
+        let now = @async.now()
+        if n <= 0 || now >= deadline {
           break
         }
-        let probe = @wire.bytes_of(buf, if n < hdr_len { n } else { hdr_len })
+        let probe = @wire.bytes_of(buf, n.min(hdr_len))
         match @ctl.decode_datagram_header(probe, counters64) {
           Some((sec, usec, pcount)) => {
             let sent_ms = sec.to_int64() * 1000L + (usec / 1000).to_int64()
-            let transit = (@async.now() - sent_ms).to_double() / 1000.0
-            rcv.set_omitting(@async.now() < omit_end)
+            let transit = (now - sent_ms).to_double() / 1000.0
+            rcv.set_omitting(now < omit_end)
             rcv.on_datagram(pcount, transit, n)
+            stream.counts.record(now, n.to_int64(), 1L)
+            if now >= omit_end {
+              stream.jitter = rcv.jitter_ms()
+            }
           }
           None => ()
         }
-        let now = @async.now()
-        if now - last > 50L {
-          q.put(
-            CMsg::UdpProg(
-              id,
-              rcv.bytes_received,
-              rcv.datagrams_received,
-              rcv.jitter_ms(),
-            ),
-          )
-          last = now
-        }
       }
-      q.put(
-        CMsg::UdpProg(
-          id,
-          rcv.bytes_received,
-          rcv.datagrams_received,
-          rcv.jitter_ms(),
-        ),
-      )
-      q.put(CMsg::Done(id))
+      stream.finished_at = Some(@async.now())
     },
     no_wait=true,
   )
@@ -852,162 +656,146 @@ fn spawn_udp_receiver(
 }
 
 ///|
-/// The reporter: single consumer of the data queue. Prints interval lines,
-/// records them for `-J`, and finally hands aggregates to the control task.
+fn record_interval(
+  live : Map[Int32, ClientStream],
+  previous : Map[Int32, @stats.Snapshot],
+  records : Array[IRecord],
+  cfg : ClientConfig,
+  t0 : Int64,
+  start : Int64,
+  end : Int64,
+  omitted : Bool,
+) -> Unit {
+  let start_s = (start - t0).to_double() / 1000.0
+  let end_s = (end - t0).to_double() / 1000.0
+  for id, stream in live {
+    let counts = stream.counts
+    let snap = if omitted {
+      @stats.Snapshot::new(end, counts.warmup_bytes, counts.warmup_packets)
+    } else {
+      @stats.Snapshot::new(end, counts.bytes, counts.packets)
+    }
+    let prior = previous.get(id).unwrap_or(@stats.Snapshot::new(start, 0L, 0L))
+    let d = @stats.Delta::between(prior, snap)
+    if cfg.json {
+      records.push({
+        socket: id,
+        start: start_s,
+        end: end_s,
+        bytes: d.bytes,
+        packets: d.packets,
+        omitted,
+      })
+    } else if !omitted {
+      let omit = cfg.omit.to_double()
+      let prefix = @report.interval_prefix(id, start_s - omit, end_s - omit)
+      let bytes = @report.pad_right(@report.fmt_bytes(d.bytes), 13)
+      println(prefix + bytes + @report.fmt_bps(d.bits_per_second))
+    }
+    previous[id] = snap
+  }
+}
+
+///|
+/// Cut reporting intervals at the warm-up boundary and at the measured end.
+/// Measurements use the sampled time, including a final fractional interval.
 async fn reporter_loop(
-  q : @aqueue.Queue[CMsg],
-  rq : @async.Queue[RMsg],
+  live : Map[Int32, ClientStream],
   cfg : ClientConfig,
   t0 : Int64,
   deadline : Int64,
   omit_end : Int64,
-) -> Unit {
-  let st = CStats::new()
-  let snaps : Map[Int32, LastSnap] = Map([])
+) -> (CStats, Array[IRecord], Int64) {
   let records : Array[IRecord] = []
-  // Snapshot of the cumulative counters at the end of the -O warm-up window.
-  // Subtracted from the final totals so the summary reports only the measured
-  // window (iperf3 `iperf_reset_stats` semantics). Stays all-zero when -O is 0.
-  let omit_base = OmitBase::new()
-  let mut omit_captured = cfg.omit <= 0
-  // The CLI rejects -i <= 0; clamp here as defense in depth so the
-  // next-report pointer can never get stuck (interval 0 would loop forever).
-  let interval_ms = (cfg.interval * 1000.0).to_int64()
-  let interval_ms = if interval_ms < 1L { 1L } else { interval_ms }
-  let mut next = t0 + interval_ms
-  let stream_count = if cfg.udp { 1 } else { cfg.parallel }
-  while @async.now() < deadline {
-    @async.sleep(25)
-    drain(q, st)
-    // Capture the warm-up baseline the first time we poll past omit_end. The
-    // data tasks report cumulative counters, so st holds the running totals
-    // including the warm-up phase at this point.
-    if !omit_captured && @async.now() >= omit_end {
-      for id in st.bytes.keys() {
-        omit_base.bytes[id] = mget64(st.bytes, id, 0L)
-      }
-      for id in st.packets.keys() {
-        omit_base.packets[id] = mget64(st.packets, id, 0L)
-      }
-      omit_captured = true
-    }
-    // Forward senders enforce their own limits. Wait for their final counters
-    // even when a byte limit rounds to a different total across streams.
-    let finished = if cfg.reverse {
-      (cfg.num_bytes > 0L && total_bytes(st) >= cfg.num_bytes) ||
-        (cfg.blockcount > 0L && total_packets(st) >= cfg.blockcount)
-    } else {
-      st.done.length() == stream_count
-    }
+  let mut previous : Map[Int32, @stats.Snapshot] = Map([])
+  let interval_ms = (cfg.interval * 1000.0).to_int64().max(1L)
+  let mut start = t0
+  let mut end = t0
+  let mut finished = false
+  while !finished {
     let now = @async.now()
-    while now >= next && next < deadline {
-      let start = next - interval_ms
-      let end = next
-      let omitted = end <= omit_end
-      for id in st.bytes.keys() {
-        let cur_bytes = mget64(st.bytes, id, 0L)
-        let cur_pkts = mget64(st.packets, id, 0L)
-        let prev = match snaps.get(id) {
-          Some(p) => p
-          None => LastSnap::new(t0, 0L, 0L)
-        }
-        let d = @stats.Delta::between(
-          @stats.Snapshot::new(prev.t_ms, prev.bytes, prev.packets),
-          @stats.Snapshot::new(end, cur_bytes, cur_pkts),
-        )
-        if !omitted && !cfg.json {
-          let sb = StringBuilder()
-          sb.write_string(
-            @report.interval_prefix(
-              id,
-              (start - t0).to_double() / 1000.0,
-              (end - t0).to_double() / 1000.0,
-            ),
-          )
-          sb.write_string(@report.pad_right(@report.fmt_bytes(d.bytes), 13))
-          sb.write_string(@report.fmt_bps(d.bits_per_second))
-          println(sb.to_string())
-        }
-        if cfg.json {
-          records.push({
-            socket: id,
-            start: (start - t0).to_double() / 1000.0,
-            end: (end - t0).to_double() / 1000.0,
-            bytes: d.bytes,
-            packets: d.packets,
-            omitted,
-          })
-        }
-        snaps[id] = LastSnap::new(end, cur_bytes, cur_pkts)
+    let mut completed = 0
+    let mut last_done = t0
+    let mut bytes = 0L
+    let mut packets = 0L
+    for stream in live.values() {
+      if stream.finished_at is Some(at) {
+        completed += 1
+        last_done = last_done.max(at)
       }
-      next += interval_ms
+      bytes += stream.counts.bytes
+      packets += stream.counts.packets
     }
-    if finished {
-      break
+    let all_done = completed == live.length()
+    let remote_limit_hit = cfg.reverse &&
+      (
+        (cfg.num_bytes > 0L && bytes >= cfg.num_bytes) ||
+        (cfg.blockcount > 0L && packets >= cfg.blockcount)
+      )
+    end = if all_done { last_done.min(deadline) } else { now.min(deadline) }
+    // Give forward writes already in flight a short time to finish before
+    // closing their sockets. The accounting window still ends at the deadline.
+    let expired = now >= deadline && (cfg.reverse || now >= deadline + 100L)
+    finished = expired || all_done || remote_limit_hit
+    if start < omit_end && end >= omit_end {
+      record_interval(live, previous, records, cfg, t0, start, omit_end, true)
+      previous = Map([])
+      start = omit_end
+    }
+    if end > start &&
+      (finished || (end < deadline && end - start >= interval_ms)) {
+      record_interval(
+        live,
+        previous,
+        records,
+        cfg,
+        t0,
+        start,
+        end,
+        start < omit_end,
+      )
+      start = end
+    }
+    if !finished {
+      let phase_end = if start < omit_end { omit_end } else { deadline }
+      let until_report = interval_ms - (now - start)
+      @async.sleep(until_report.min(phase_end - now).min(25L).max(1L).to_int())
     }
   }
-  drain(q, st)
-  rq.put(RMsg::Intervals(records))
-  rq.put(RMsg::Final(st, omit_base))
-  ()
+  let st = CStats::new()
+  for id, stream in live {
+    st.bytes[id] = stream.counts.bytes
+    st.packets[id] = stream.counts.packets
+    st.jitter[id] = stream.jitter
+  }
+  (st, records, end)
 }
 
 ///|
-/// Sender-side (or reverse receiver-side) results for EXCHANGE_RESULTS.
-/// Bytes/packets are post-omit (final cumulative minus the warm-up baseline)
-/// so the peer renders the receiver summary over the measured window only.
+/// Exchange only measured counters and a duration relative to the end of warm-up.
 fn client_results(
   cfg : ClientConfig,
   st : CStats,
-  t0 : Int64,
-  omit_base : OmitBase,
+  seconds : Double,
 ) -> @ctl.Results {
   let streams : Array[@ctl.StreamResult] = []
-  for id in st.bytes.keys() {
-    // Subtract the warm-up baseline: the summary must report only bytes
-    // transferred during the measured (post-omit) window.
-    let bytes = mget64(st.bytes, id, 0L) - omit_base.bytes_of(id)
-    let packets = mget64(st.packets, id, 0L) - omit_base.packets_of(id)
-    if cfg.udp && cfg.reverse {
-      streams.push({
-        id,
-        bytes,
-        retransmits: -1L,
-        jitter: mgetd(st.jitter, id, 0.0),
-        errors: -1L,
-        omitted_errors: 0L,
-        packets,
-        omitted_packets: 0L,
-        start_time: cfg.omit.to_double(),
-        end_time: (@async.now() - t0).to_double() / 1000.0,
-      })
-    } else if cfg.udp {
-      streams.push({
-        id,
-        bytes,
-        retransmits: -1L,
-        jitter: 0.0,
-        errors: -1L,
-        omitted_errors: 0L,
-        packets,
-        omitted_packets: 0L,
-        start_time: cfg.omit.to_double(),
-        end_time: (@async.now() - t0).to_double() / 1000.0,
-      })
-    } else {
-      streams.push({
-        id,
-        bytes,
-        retransmits: -1L,
-        jitter: 0.0,
-        errors: -1L,
-        omitted_errors: 0L,
-        packets: -1L,
-        omitted_packets: 0L,
-        start_time: cfg.omit.to_double(),
-        end_time: (@async.now() - t0).to_double() / 1000.0,
-      })
-    }
+  for id, bytes in st.bytes {
+    streams.push({
+      id,
+      bytes,
+      retransmits: -1L,
+      jitter: mgetd(st.jitter, id, 0.0),
+      errors: -1L,
+      omitted_errors: 0L,
+      packets: if cfg.udp {
+        mget64(st.packets, id, 0L)
+      } else {
+        -1L
+      },
+      omitted_packets: 0L,
+      start_time: 0.0,
+      end_time: seconds,
+    })
   }
   if streams.is_empty() {
     streams.push(empty_stream())

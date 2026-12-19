@@ -108,6 +108,10 @@ pub fn UdpReceiver::on_datagram(
 ///|
 /// Move the accounting into/out of the omitted warm-up window.
 pub fn UdpReceiver::set_omitting(self : UdpReceiver, omitting : Bool) -> Unit {
+  if self.omitting && !omitting {
+    self.jitter = 0.0
+    self.first_packet = true
+  }
   self.omitting = omitting
 }
 

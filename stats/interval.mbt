@@ -10,6 +10,44 @@ pub fn bits_per_second(bytes : Int64, seconds : Double) -> Double {
 }
 
 ///|
+/// Per-stream counters split at the local warm-up boundary. Keeping the two
+/// windows separate makes reporting independent of when a task samples them.
+pub struct TransferCounter {
+  measurement_start : Int64
+  mut warmup_bytes : Int64
+  mut warmup_packets : Int64
+  mut bytes : Int64
+  mut packets : Int64
+}
+
+///|
+pub fn TransferCounter::new(measurement_start : Int64) -> TransferCounter {
+  {
+    measurement_start,
+    warmup_bytes: 0L,
+    warmup_packets: 0L,
+    bytes: 0L,
+    packets: 0L,
+  }
+}
+
+///|
+pub fn TransferCounter::record(
+  self : TransferCounter,
+  at : Int64,
+  bytes : Int64,
+  packets : Int64,
+) -> Unit {
+  if at < self.measurement_start {
+    self.warmup_bytes += bytes
+    self.warmup_packets += packets
+  } else {
+    self.bytes += bytes
+    self.packets += packets
+  }
+}
+
+///|
 /// A point-in-time counter snapshot (monotonic-ish clock in ms).
 pub(all) struct Snapshot {
   t_ms : Int64

@@ -77,27 +77,43 @@ test "reverse UDP summary uses server sent bytes and client receive stats" {
     json: true,
   }
   let st = CStats::new()
-  absorb(CMsg::UdpProg(1, 900L, 9L, 0.5), st)
+  st.bytes[1] = 900L
+  st.packets[1] = 9L
+  st.jitter[1] = 0.5
   let server = @ctl.Results::single({
     ..empty_stream(),
     id: 1,
     bytes: 1000L,
-    packets: 10L,
-    end_time: 1.0,
+    packets: 20L,
+    omitted_packets: 10L,
+    end_time: 1.25,
   })
-  let report = build_json_report(cfg, st, [], server, 0L, 1000L, OmitBase::new())
-  guard report is { "end": { "sum_sent": sent, "sum_received": received, .. }, .. } else {
+  let report = build_json_report(cfg, st, [], server, 1.0)
+  guard report
+    is { "end": { "sum_sent": sent, "sum_received": received, .. }, .. } else {
     fail("missing report totals")
   }
-  assert_true(sent is { "sender": True, "bytes": Number(1000.0, ..), .. })
-  assert_true(received is {
-    "sender": False,
-    "bytes": Number(900.0, ..),
-    "jitter_ms": Number(0.5, ..),
-    "lost_packets": Number(1.0, ..),
-    "lost_percent": Number(10.0, ..),
-    ..
-  })
+  assert_true(
+    sent
+    is {
+      "sender": True,
+      "bytes": Number(1000.0, ..),
+      "seconds": Number(1.25, ..),
+      ..
+    },
+  )
+  assert_true(
+    received
+    is {
+      "sender": False,
+      "bytes": Number(900.0, ..),
+      "seconds": Number(1.0, ..),
+      "jitter_ms": Number(0.5, ..),
+      "lost_packets": Number(1.0, ..),
+      "lost_percent": Number(10.0, ..),
+      ..
+    },
+  )
 }
 
 ///|
@@ -112,61 +128,4 @@ test "stamp_datagram patches the 12-byte iperf3 UDP header in place" {
   @ctl.stamp_datagram(buf, 1700000000999L, 1L)
   assert_eq(@ctl.get_u32_be(@wire.bytes_of(buf, 12), 0), 1700000000)
   assert_eq(@ctl.get_u32_be(@wire.bytes_of(buf, 12), 4), 999000)
-}
-
-///|
-/// Regression for the omit warm-up fix: the summary must report only bytes
-/// transferred during the measured (post-omit) window. OmitBase holds the
-/// cumulative counter at the end of the warm-up; post-omit = final - base.
-test "OmitBase: bytes_of/packets_of return the warm-up baseline per stream" {
-  let ob = OmitBase::new()
-  ob.bytes[1] = 200L
-  ob.bytes[3] = 500L
-  ob.packets[1] = 5L
-  ob.packets[3] = 10L
-  assert_eq(ob.bytes_of(1), 200L)
-  assert_eq(ob.bytes_of(3), 500L)
-  assert_eq(ob.packets_of(1), 5L)
-  assert_eq(ob.packets_of(3), 10L)
-  // A stream with no captured baseline defaults to 0 (omit=0 or unseen).
-  assert_eq(ob.bytes_of(99), 0L)
-  assert_eq(ob.packets_of(99), 0L)
-}
-
-///|
-test "total_omit_bytes/packets sum the warm-up baseline across all streams" {
-  let ob = OmitBase::new()
-  ob.bytes[1] = 200L
-  ob.bytes[3] = 300L
-  ob.packets[1] = 5L
-  ob.packets[3] = 10L
-  assert_eq(total_omit_bytes(ob), 500L)
-  assert_eq(total_omit_packets(ob), 15L)
-  // Empty baseline (omit=0) sums to zero — the subtraction is a no-op.
-  let empty = OmitBase::new()
-  assert_eq(total_omit_bytes(empty), 0L)
-  assert_eq(total_omit_packets(empty), 0L)
-}
-
-///|
-/// When omit > 0, the post-omit bytes used in the summary equal the final
-/// cumulative total minus the warm-up baseline. This test constructs a CStats
-/// with known totals and an OmitBase with a known baseline, then checks the
-/// arithmetic the summary relies on (without needing the async runtime that
-/// client_results pulls in for end_time).
-test "omit subtraction: post-omit bytes = final cumulative - warm-up baseline" {
-  let st = CStats::new()
-  st.bytes[1] = 1000000L // cumulative total including 1s warm-up
-  st.packets[1] = 100L
-  let ob = OmitBase::new()
-  ob.bytes[1] = 150000L // bytes transferred during the 1s warm-up
-  ob.packets[1] = 15L
-  // The same subtraction the summary applies:
-  let post_bytes = mget64(st.bytes, 1, 0L) - ob.bytes_of(1)
-  let post_pkts = mget64(st.packets, 1, 0L) - ob.packets_of(1)
-  assert_eq(post_bytes, 850000L)
-  assert_eq(post_pkts, 85L)
-  // Without omit the baseline is zero, so the full total is reported.
-  let no_omit = OmitBase::new()
-  assert_eq(mget64(st.bytes, 1, 0L) - no_omit.bytes_of(1), 1000000L)
 }

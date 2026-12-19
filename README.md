@@ -48,6 +48,11 @@ CLI 误用拒绝与 `-J` 合法性检查）。自 v0.1.4 起，这套互操作�
 
 ## 基准（同机回环，Windows 11，Ryzen 7 8845H，MoonBit native 后端）
 
+**预热验收复测（v0.1.10）**：`-O 1 -t 1 -b 8M -l 1000` 先预热 1 秒，再测量 1 秒。
+正向 TCP 和 UDP 的客户端汇总只采用测量阶段的字节，`-J` 的预热区间标为 `omitted`，
+未剔除区间的字节之和与发送汇总一致。使用 `-n` 或 `-k` 时，限额从测量阶段开始扣减。
+可用 `scripts/omit_smoke.py` 对照复测。
+
 > **v0.1.5 修正**：v0.1.4 及之前，使用 `-O`（omit 预热）时汇总吞吐会把预热
 > 阶段的字节计入分子、却用剔除预热后的时长做分母，导致报告值系统性偏高
 > （约 1.2–2×，视预热阶段实际吞吐而定）。v0.1.5 在预热结束时刻为每条流
@@ -97,7 +102,7 @@ CLI 误用拒绝与 `-J` 合法性检查）。自 v0.1.4 起，这套互操作�
 | 报告参数 | `-i 0.5` 小数间隔 + `-O 1` 预热，自互通 | 通过 |
 | CLI 误用 | 连不上端口、`-b 垃圾值`、`-s -c` 同用、缺模式、`-i 0`、UDP `-l 4` | 均以非零退出码拒绝 |
 
-单元测试另有 60 项覆盖：封帧编解码、cookie、流 id 序列、限速解析（含
+单元测试覆盖封帧编解码、cookie、流 id 序列、限速解析（含
 K/M/G/T 与越界拒绝）、Int64 溢出防护、RFC 1889 抖动/乱序、JSON 结果
 编解码与格式化、`-O` 预热基线减法的回归测试，以及负长度/参数校验等
 安全防护测试。
@@ -212,11 +217,14 @@ bash examples/loopback_demo.sh
 
 ```bash
 moon check   # 类型检查（0 警告）
-moon test    # 60 个单元测试（协议编解码、RFC 1889 抖动、边界与格式化）
+moon test    # 协议编解码、RFC 1889 抖动、边界与格式化
 moon build   # 构建 CLI
 
 # 与真实 iperf3 的互操作矩阵（CI 的 interop 任务同款，需本机装有 iperf3）
 bash scripts/interop.sh _build/native/debug/build/cmd/main/main "$(command -v iperf3)" 15601
+
+# 验证 -O 的测量时长、字节数和区间，外加 iperf3 双向对照
+python3 scripts/omit_smoke.py _build/native/debug/build/cmd/main/main --reference "$(command -v iperf3)"
 ```
 
 包结构：

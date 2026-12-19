@@ -8,52 +8,27 @@
 ///      or complete the UDP connect handshake for `-u`
 ///   4. send TEST_START, then TEST_RUNNING
 ///   5. count bytes until the client sends TEST_END and closes its data
-///      sockets (the client closes before TEST_END so the receiver's final
-///      push lands deterministically)
+///      sockets, then freeze the post-warm-up counters for result exchange
 ///   6. EXCHANGE_RESULTS: read client results JSON, then send our own
 ///   7. DISPLAY_RESULTS, wait for IPERF_DONE
 
 ///|
 /// Per-stream receiver accounting collected from the data tasks.
 priv struct TestStats {
-  bytes : Map[Int32, Int64]
-  packets : Map[Int32, Int64]
-  jitter : Map[Int32, Double]
-  errors : Map[Int32, Int64]
-  omitted : Map[Int32, Int64]
+  streams : Map[Int32, @stats.TransferCounter]
+  udp : @stats.UdpReceiver
   done : Map[Int32, Bool]
-  /// Cumulative byte counter at the end of the -O warm-up window, per stream.
-  /// Subtracted from the final total so the summary reports only the measured
-  /// window (iperf3 `iperf_reset_stats` semantics). Zero when -O is 0.
-  omit_base_bytes : Map[Int32, Int64]
-  /// Cumulative packet counter at the end of the -O warm-up window, per stream.
-  omit_base_packets : Map[Int32, Int64]
+  mut frozen : Bool
 }
 
 ///|
 fn TestStats::new() -> TestStats {
   {
-    bytes: Map([]),
-    packets: Map([]),
-    jitter: Map([]),
-    errors: Map([]),
-    omitted: Map([]),
+    streams: Map([]),
+    udp: @stats.UdpReceiver::new(),
     done: Map([]),
-    omit_base_bytes: Map([]),
-    omit_base_packets: Map([]),
+    frozen: false,
   }
-}
-
-///|
-/// Post-omit bytes for a stream: final cumulative minus the warm-up baseline.
-fn stats_bytes_after_omit(st : TestStats, id : Int32) -> Int64 {
-  mget64(st.bytes, id, 0L) - mget64(st.omit_base_bytes, id, 0L)
-}
-
-///|
-/// Post-omit packets for a stream: final cumulative minus the warm-up baseline.
-fn stats_packets_after_omit(st : TestStats, id : Int32) -> Int64 {
-  mget64(st.packets, id, 0L) - mget64(st.omit_base_packets, id, 0L)
 }
 
 ///|
@@ -95,10 +70,7 @@ fn TestStats::all_done(self : TestStats, nstreams : Int32) -> Bool {
   if self.done.length() < nstreams {
     return false
   }
-  // Every stream must have sent Done (done[id] == true). A stream that only
-  // sent Prog has done[id] == false and is still running — waiting for its
-  // final push. The old length-only check returned true as soon as every
-  // stream had sent a single Prog, which could drop the final counts.
+  // Wait for EOF on every stream before freezing TCP receive counters.
   let mut count = 0
   for id in self.done.keys() {
     match self.done.get(id) {
@@ -112,20 +84,8 @@ fn TestStats::all_done(self : TestStats, nstreams : Int32) -> Bool {
 ///|
 /// Messages flowing from data-socket tasks into the control task.
 priv enum SMsg {
-  /// A TCP data connection completed its cookie handshake.
   Ready(@socket.Tcp)
-  /// The UDP handshake completed; carries the client's data address.
   UdpReady(@socket.Addr)
-  /// Periodic/final progress: (stream id, bytes).
-  Prog(Int32, Int64)
-  /// UDP progress: (id, bytes, packets_received, jitter_ms, errors, omitted).
-  UdpProg(Int32, Int64, Int64, Double, Int64, Int64)
-  /// Cumulative (bytes, packets) snapshot at the end of the -O warm-up window.
-  /// Sent once per stream when the omit period ends; captured as the baseline
-  /// subtracted from the final totals in the summary.
-  OmitBase(Int32, Int64, Int64)
-  /// The stream task finished (EOF or deadline).
-  Done(Int32)
 }
 
 ///|
@@ -270,66 +230,53 @@ async fn handle_test(
           udp_peer = Some(peer2)
           got += 1
         }
-        _ => ()
       }
     }
     // --- measured phase ---
     @wire.write_state(conn, @ctl.TEST_START)
-    @wire.write_state(conn, @ctl.TEST_RUNNING)
     let t0 = @async.now()
     let deadline = t0 + params.total_seconds().to_int64() * 1000L
-    // End of the -O warm-up window (t0 when omit is 0); data tasks snapshot
-    // their cumulative counters here so the summary excludes the ramp phase.
     let omit_end = t0 + params.omit.to_int64() * 1000L
+    let st = TestStats::new()
+    for index in 0..<nstreams {
+      st.streams[@ctl.stream_id(index + 1)] = @stats.TransferCounter::new(
+        omit_end,
+      )
+    }
+    @wire.write_state(conn, @ctl.TEST_RUNNING)
     if params.udp {
-      match udp_peer {
-        Some(peer2) =>
-          if params.reverse {
-            spawn_udp_sender(
-              g,
-              q,
-              udp,
-              peer2,
-              1,
-              params.bitrate(),
-              deadline,
-              blksize,
-              omit_end,
-            )
-          } else {
-            spawn_udp_receiver(
-              g,
-              q,
-              udp,
-              1,
-              blksize,
-              params.udp_counters_64bit == 1,
-              omit_end,
-            )
-          }
-        None => ()
-      }
-    } else if params.reverse {
-      let mut i = 0
-      while i < streams.length() {
-        // Stream ids follow iperf3's quirky iperf_add_stream sequence
-        // (1, 3, 4, ...), which both peers validate in EXCHANGE_RESULTS.
-        spawn_tcp_sender(
-          g,
-          q,
-          streams[i],
-          @ctl.stream_id(i + 1),
-          deadline,
-          blksize,
-          omit_end,
-        )
-        i += 1
+      if udp_peer is Some(peer2) {
+        if params.reverse {
+          spawn_udp_sender(
+            g,
+            st,
+            udp,
+            peer2,
+            params.bitrate(),
+            t0,
+            deadline,
+            blksize,
+          )
+        } else {
+          spawn_udp_receiver(
+            g,
+            st,
+            udp,
+            blksize,
+            params.udp_counters_64bit == 1,
+            omit_end,
+          )
+        }
       }
     } else {
-      let mut i = 0
-      while i < streams.length() {
-        spawn_tcp_receiver(g, q, streams[i], @ctl.stream_id(i + 1), blksize, omit_end)
-        i += 1
+      for index in 0..<streams.length() {
+        let id = @ctl.stream_id(index + 1)
+        let c = streams[index]
+        if params.reverse {
+          spawn_tcp_sender(g, st, c, id, deadline, blksize)
+        } else {
+          spawn_tcp_receiver(g, st, c, id, blksize)
+        }
       }
     }
     // --- control loop ---
@@ -351,18 +298,25 @@ async fn handle_test(
         }
       }
     }
-    // --- settle: wait for the data tasks' final pushes ---
-    let st = TestStats::new()
-    let mut rounds = 0
-    while rounds < 10 && !st.all_done(nstreams) {
-      drain(q, st)
-      if !st.all_done(nstreams) {
-        @async.sleep(50)
-      }
-      rounds += 1
+    let test_end = @async.now()
+    let measured_end = if params.reverse {
+      test_end.min(deadline)
+    } else {
+      test_end
     }
-    drain(q, st)
-    let end_s = (@async.now() - t0).to_double() / 1000.0
+    let seconds = (measured_end - omit_end).max(0L).to_double() / 1000.0
+    // Let TCP drain already queued data. UDP has no EOF; freeze its receive
+    // counters at TEST_END instead of including the control wait in the rate.
+    if !params.udp && test_end >= omit_end {
+      let mut rounds = 0
+      while rounds < 10 && !st.all_done(nstreams) {
+        @async.sleep(50)
+        rounds += 1
+      }
+    }
+    st.frozen = true
+    let summary = build_summary_text(params, st, seconds)
+    let server_text = if params.get_server_output > 0 { summary } else { "" }
     // --- result exchange: server reads client results first, then sends
     // its own (client does send_results -> get_results) ---
     @wire.write_state(conn, @ctl.EXCHANGE_RESULTS)
@@ -374,13 +328,9 @@ async fn handle_test(
       Some(j) => @ctl.Results::from_json(j).streams.map(fn(s) { s.id })
       None => []
     }
-    let summary = build_summary_text(params, st, end_s)
-    // --get-server-output (iperf3 semantics): the client asked for our
-    // summary, so ride it along inside the results JSON.
-    let server_text = if params.get_server_output > 0 { summary } else { "" }
     @wire.write_json_msg(
       conn,
-      build_results(params, st, end_s, peer_ids, server_text).to_json(),
+      build_results(params, st, seconds, peer_ids, server_text).to_json(),
     )
     @wire.write_state(conn, @ctl.DISPLAY_RESULTS)
     println(summary)
@@ -394,70 +344,25 @@ async fn handle_test(
 }
 
 ///|
-/// Drain everything currently queued into the stats maps.
-fn drain(q : @aqueue.Queue[SMsg], st : TestStats) -> Unit {
-  while true {
-    let r = q.try_get() catch { _ => None }
-    match r {
-      Some(SMsg::Prog(id, b)) => {
-        st.bytes[id] = b
-        st.done[id] = false
-      }
-      Some(SMsg::UdpProg(id, b, pk, j, e, o)) => {
-        st.bytes[id] = b
-        st.packets[id] = pk
-        st.jitter[id] = j
-        st.errors[id] = e
-        st.omitted[id] = o
-        st.done[id] = false
-      }
-      Some(SMsg::OmitBase(id, b, p)) => {
-        st.omit_base_bytes[id] = b
-        st.omit_base_packets[id] = p
-      }
-      Some(SMsg::Done(id)) => st.done[id] = true
-      Some(_) => ()
-      None => break
-    }
-  }
-  ()
-}
-
-///|
 fn spawn_tcp_receiver(
   g : @async.TaskGroup[Unit],
-  q : @aqueue.Queue[SMsg],
+  st : TestStats,
   c : @socket.Tcp,
   id : Int32,
   blksize : Int32,
-  omit_end : Int64,
 ) -> Unit {
   g.spawn_bg(
     () => {
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'\x00')
-      let mut total : Int64 = 0L
-      let mut last = @async.now()
-      // Snapshot the cumulative counter once when the -O warm-up window
-      // ends, so the summary can subtract it (TCP has no packet counter).
-      let mut omit_reported = omit_end <= 0L
+      let counts = st.streams[id]
       while true {
         let n = c.read(buf, max_len=blksize)
-        if n <= 0 {
+        if n <= 0 || st.frozen {
           break
         }
-        total += n.to_int64()
-        if !omit_reported && @async.now() >= omit_end {
-          q.put(SMsg::OmitBase(id, total, 0L))
-          omit_reported = true
-        }
-        let now = @async.now()
-        if now - last > 50L {
-          q.put(SMsg::Prog(id, total))
-          last = now
-        }
+        counts.record(@async.now(), n.to_int64(), 0L)
       }
-      q.put(SMsg::Prog(id, total))
-      q.put(SMsg::Done(id))
+      st.done[id] = true
     },
     no_wait=true,
   )
@@ -467,34 +372,28 @@ fn spawn_tcp_receiver(
 ///|
 fn spawn_tcp_sender(
   g : @async.TaskGroup[Unit],
-  q : @aqueue.Queue[SMsg],
+  st : TestStats,
   c : @socket.Tcp,
   id : Int32,
   deadline : Int64,
   blksize : Int32,
-  omit_end : Int64,
 ) -> Unit {
   g.spawn_bg(
     () => {
       let pattern = @ctl.make_payload(blksize)
-      let mut sent : Int64 = 0L
-      let mut last = @async.now()
-      let mut omit_reported = omit_end <= 0L
-      while @async.now() < deadline {
-        c.write(pattern)
-        sent += blksize.to_int64()
-        if !omit_reported && @async.now() >= omit_end {
-          q.put(SMsg::OmitBase(id, sent, 0L))
-          omit_reported = true
-        }
+      let counts = st.streams[id]
+      while true {
         let now = @async.now()
-        if now - last > 50L {
-          q.put(SMsg::Prog(id, sent))
-          last = now
+        if now >= deadline || st.frozen {
+          break
         }
+        c.write(pattern)
+        if st.frozen {
+          break
+        }
+        counts.record(now, blksize.to_int64(), 0L)
       }
-      q.put(SMsg::Prog(id, sent))
-      q.put(SMsg::Done(id))
+      st.done[id] = true
     },
     no_wait=true,
   )
@@ -504,87 +403,47 @@ fn spawn_tcp_sender(
 ///|
 fn spawn_udp_receiver(
   g : @async.TaskGroup[Unit],
-  q : @aqueue.Queue[SMsg],
+  st : TestStats,
   udp : @socket.UdpServer,
-  id : Int32,
   blksize : Int32,
   counters64 : Bool,
   omit_end : Int64,
 ) -> Unit {
   g.spawn_bg(
     () => {
-      let rcv = @stats.UdpReceiver::new()
+      let rcv = st.udp
+      let counts = st.streams[1]
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'\x00')
       let hdr_len = if counters64 {
         @ctl.DATAGRAM_HEADER_SIZE_64
       } else {
         @ctl.DATAGRAM_HEADER_SIZE
       }
-      let mut last = @async.now()
-      let mut omit_reported = omit_end <= 0L
       while true {
         let (n, from) = udp.recvfrom(buf, max_len=blksize)
-        if n <= 0 {
+        let now = @async.now()
+        if n <= 0 || st.frozen {
           break
         }
         if n >= 4 && @ctl.is_udp_connect_msg(@wire.bytes_of(buf, 4)) {
-          // A (possibly extra) stream handshake, e.g. from a multi-stream
-          // iperf3 `-u -P N` client: answer it so that stream does not hang
-          // waiting for its reply, and do not count it as test data.
-          let _ = try {
-            udp.sendto(@ctl.udp_connect_reply(), from)
-            true
-          } catch {
-            _ => false
+          // A reference client may announce additional UDP streams on this port.
+          udp.sendto(@ctl.udp_connect_reply(), from) catch {
+            _ => ()
           }
         } else {
-          let probe = @wire.bytes_of(buf, if n < hdr_len { n } else { hdr_len })
+          let probe = @wire.bytes_of(buf, n.min(hdr_len))
           match @ctl.decode_datagram_header(probe, counters64) {
             Some((sec, usec, pcount)) => {
-              // Sender timestamps are on the sender's clock; only the
-              // difference against our arrival time is used, so clock offsets
-              // cancel out (same differential jitter math as iperf3).
               let sent_ms = sec.to_int64() * 1000L + (usec / 1000).to_int64()
-              let transit = (@async.now() - sent_ms).to_double() / 1000.0
-              // Route loss buckets into the omitted pool during warm-up so
-              // the post-omit jitter/loss stats exclude the ramp phase.
-              rcv.set_omitting(@async.now() < omit_end)
+              let transit = (now - sent_ms).to_double() / 1000.0
+              rcv.set_omitting(now < omit_end)
               rcv.on_datagram(pcount, transit, n)
+              counts.record(now, n.to_int64(), 1L)
             }
             None => ()
           }
         }
-        // Snapshot cumulative bytes/packets once when the warm-up window ends.
-        if !omit_reported && @async.now() >= omit_end {
-          q.put(SMsg::OmitBase(id, rcv.bytes_received, rcv.datagrams_received))
-          omit_reported = true
-        }
-        let now = @async.now()
-        if now - last > 50L {
-          q.put(
-            SMsg::UdpProg(
-              id,
-              rcv.bytes_received,
-              rcv.datagrams_received,
-              rcv.jitter_ms(),
-              rcv.cnt_error,
-              rcv.omitted_cnt_error,
-            ),
-          )
-          last = now
-        }
       }
-      q.put(
-        SMsg::UdpProg(
-          id,
-          rcv.bytes_received,
-          rcv.datagrams_received,
-          rcv.jitter_ms(),
-          rcv.cnt_error,
-          rcv.omitted_cnt_error,
-        ),
-      )
-      q.put(SMsg::Done(id))
     },
     no_wait=true,
   )
@@ -592,63 +451,44 @@ fn spawn_udp_receiver(
 }
 
 ///|
-/// Reverse UDP: the server paces datagrams towards the client address
-/// learned during the handshake, straight from the listener socket.
 fn spawn_udp_sender(
   g : @async.TaskGroup[Unit],
-  q : @aqueue.Queue[SMsg],
+  st : TestStats,
   udp : @socket.UdpServer,
   peer : @socket.Addr,
-  id : Int32,
   bitrate : Int64,
+  t0 : Int64,
   deadline : Int64,
   blksize : Int32,
-  omit_end : Int64,
 ) -> Unit {
   g.spawn_bg(
     () => {
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'x')
-      let t0 = @async.now()
-      let mut sent : Int64 = 0L
-      let mut pcount : Int64 = 0L
-      let mut last = @async.now()
-      let mut omit_reported = omit_end <= 0L
-      while @async.now() < deadline {
-        // Time-driven pacing towards the negotiated bitrate.
+      let counts = st.streams[1]
+      let mut sequence = 0L
+      while !st.frozen && @async.now() < deadline {
         let elapsed = @async.now() - t0 + 1L
         let target = @stats.target_datagrams(elapsed, bitrate, blksize)
-        while pcount < target && @async.now() < deadline {
-          // Stamp and send first; only advance pcount on success so a failed
-          // sendto does not create a sequence-number gap that the receiver
-          // would count as a lost datagram.
-          let next_pcount = pcount + 1L
-          @ctl.stamp_datagram(buf, @async.now(), next_pcount)
+        while sequence < target {
+          let now = @async.now()
+          if now >= deadline || st.frozen {
+            break
+          }
+          @ctl.stamp_datagram(buf, now, sequence + 1L)
           let ok = try {
             udp.sendto(Bytes::from_array(buf), peer)
             true
           } catch {
             _ => false
           }
-          if !ok {
+          if !ok || st.frozen {
             break
           }
-          pcount = next_pcount
-          sent += blksize.to_int64()
-        }
-        // Snapshot cumulative bytes/packets once when the warm-up window ends.
-        if !omit_reported && @async.now() >= omit_end {
-          q.put(SMsg::OmitBase(id, sent, pcount))
-          omit_reported = true
+          sequence += 1L
+          counts.record(now, blksize.to_int64(), 1L)
         }
         @async.sleep(1)
-        let now = @async.now()
-        if now - last > 50L {
-          q.put(SMsg::Prog(id, sent))
-          last = now
-        }
       }
-      q.put(SMsg::Prog(id, sent))
-      q.put(SMsg::Done(id))
     },
     no_wait=true,
   )
@@ -665,11 +505,11 @@ fn spawn_udp_sender(
 fn build_results(
   params : @ctl.Params,
   st : TestStats,
-  end_s : Double,
+  seconds : Double,
   peer_ids : Array[Int32],
   server_output_text : String,
 ) -> @ctl.Results {
-  let ordinals = Array::from_iter(st.bytes.keys())
+  let ordinals = Array::from_iter(st.streams.keys())
   ordinals.sort()
   let streams : Array[@ctl.StreamResult] = []
   let mut pos = 0
@@ -681,36 +521,31 @@ fn build_results(
       @ctl.stream_id(ordinal)
     }
     pos += 1
-    // Post-omit bytes/packets: cumulative total minus the warm-up baseline,
-    // so the client renders the receiver summary over the measured window only.
-    let bytes = stats_bytes_after_omit(st, id)
-    if params.udp {
-      streams.push({
-        id: out_id,
-        bytes,
-        retransmits: -1L,
-        jitter: mgetd(st.jitter, id, 0.0),
-        errors: mget64(st.errors, id, -1L),
-        omitted_errors: mget64(st.omitted, id, 0L),
-        packets: stats_packets_after_omit(st, id),
-        omitted_packets: 0L,
-        start_time: params.omit.to_double(),
-        end_time: end_s,
-      })
-    } else {
-      streams.push({
-        id: out_id,
-        bytes,
-        retransmits: -1L,
-        jitter: 0.0,
-        errors: -1L,
-        omitted_errors: 0L,
-        packets: -1L,
-        omitted_packets: 0L,
-        start_time: params.omit.to_double(),
-        end_time: end_s,
-      })
-    }
+    let counts = st.streams[id]
+    streams.push({
+      id: out_id,
+      bytes: counts.bytes,
+      retransmits: -1L,
+      jitter: if params.udp && !params.reverse && counts.packets > 0L {
+        st.udp.jitter_ms()
+      } else {
+        0.0
+      },
+      errors: if params.udp && !params.reverse {
+        st.udp.cnt_error
+      } else {
+        -1L
+      },
+      omitted_errors: 0L,
+      packets: if params.udp {
+        counts.packets
+      } else {
+        -1L
+      },
+      omitted_packets: 0L,
+      start_time: 0.0,
+      end_time: seconds,
+    })
   }
   if streams.is_empty() {
     let fallback = if peer_ids.length() > 0 { peer_ids[0] } else { 1 }
@@ -723,8 +558,8 @@ fn build_results(
       omitted_errors: 0L,
       packets: -1L,
       omitted_packets: 0L,
-      start_time: params.omit.to_double(),
-      end_time: end_s,
+      start_time: 0.0,
+      end_time: seconds,
     })
   }
   {
@@ -743,56 +578,27 @@ fn build_results(
 fn build_summary_text(
   params : @ctl.Params,
   st : TestStats,
-  end_s : Double,
+  seconds : Double,
 ) -> String {
   let out = StringBuilder()
   out.write_string(
     "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -\n",
   )
   out.write_string("[ ID] Interval           Transfer     Bitrate\n")
-  for id in st.bytes.keys() {
-    // Post-omit bytes: cumulative total minus the warm-up baseline, so the
-    // reported bitrate reflects only the measured (post-ramp) window.
-    let bytes = stats_bytes_after_omit(st, id)
-    // Clamp the measured window to >= 0: if the test ended during warm-up
-    // (end_s < omit), the raw difference is negative. bits_per_second guards
-    // against <= 0, but be explicit for clarity.
-    let window = if end_s > params.omit.to_double() {
-      end_s - params.omit.to_double()
-    } else {
-      0.0
-    }
-    let bps = @stats.bits_per_second(bytes, window)
+  for id, counts in st.streams {
+    let bps = @stats.bits_per_second(counts.bytes, seconds)
     let sb = StringBuilder()
-    sb.write_string(@report.interval_prefix(id, params.omit.to_double(), end_s))
-    sb.write_string(@report.pad_right(@report.fmt_bytes(bytes), 13))
+    sb.write_string(@report.interval_prefix(id, 0.0, seconds))
+    sb.write_string(@report.pad_right(@report.fmt_bytes(counts.bytes), 13))
     sb.write_string(@report.fmt_bps(bps))
-    if params.udp {
-      sb.write_string("  \{@report.fixed(mgetd(st.jitter, id, 0.0), 3)} ms")
-      let pk = stats_packets_after_omit(st, id)
-      let e = mget64(st.errors, id, 0L)
-      sb.write_string("  \{e}/\{pk}")
+    if params.udp && !params.reverse {
+      sb.write_string("  \{@report.fixed(st.udp.jitter_ms(), 3)} ms")
+      sb.write_string("  \{st.udp.cnt_error}/\{counts.packets}")
     }
-    sb.write_string("    receiver")
+    sb.write_string(if params.reverse { "    sender" } else { "    receiver" })
     out.write_string(sb.to_string())
     out.write_string("\n")
   }
   out.write_string("\n")
   out.to_string()
-}
-
-///|
-fn mget64(m : Map[Int32, Int64], k : Int32, d : Int64) -> Int64 {
-  match m.get(k) {
-    Some(v) => v
-    None => d
-  }
-}
-
-///|
-fn mgetd(m : Map[Int32, Double], k : Int32, d : Double) -> Double {
-  match m.get(k) {
-    Some(v) => v
-    None => d
-  }
 }

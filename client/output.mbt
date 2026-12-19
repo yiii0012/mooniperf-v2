@@ -6,40 +6,24 @@ fn print_final(
   cfg : ClientConfig,
   st : CStats,
   server : @ctl.Results,
-  t0 : Int64,
-  end_t : Int64,
-  omit_base : OmitBase,
+  seconds : Double,
 ) -> Unit {
-  let elapsed = (end_t - t0).to_double() / 1000.0
-  // Clamp the measured window to >= 0: if the test ended during the warm-up
-  // phase (elapsed < omit), the raw difference is negative and would produce
-  // misleading bitrate/interval output. bits_per_second already guards
-  // against <= 0, but the interval_prefix start/end pair still needs a
-  // non-negative window for correct display.
-  let window = if elapsed > cfg.omit.to_double() {
-    elapsed - cfg.omit.to_double()
-  } else {
-    0.0
-  }
   println("- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -")
   if cfg.udp {
     println(
       "[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total  Lost%",
     )
     for id in st.bytes.keys() {
-      // Post-omit bytes: cumulative total minus the warm-up baseline.
-      let bytes = mget64(st.bytes, id, 0L) - omit_base.bytes_of(id)
-      let pkts = mget64(st.packets, id, 0L) - omit_base.packets_of(id)
-      let bps = @stats.bits_per_second(bytes, window)
+      let bytes = mget64(st.bytes, id, 0L)
+      let pkts = mget64(st.packets, id, 0L)
+      let bps = @stats.bits_per_second(bytes, seconds)
       let sb = StringBuilder()
-      sb.write_string(
-        @report.interval_prefix(id, cfg.omit.to_double(), elapsed),
-      )
+      sb.write_string(@report.interval_prefix(id, 0.0, seconds))
       sb.write_string(@report.pad_right(@report.fmt_bytes(bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
       if cfg.reverse {
         let sent_pkts = if server.streams.length() > 0 {
-          server.streams[0].packets
+          peer_packets(server.streams[0])
         } else {
           pkts
         }
@@ -51,30 +35,29 @@ fn print_final(
       println(sb.to_string())
     }
     for s in server.streams {
-      let window_s = s.end_time - s.start_time
+      let window_s = peer_seconds(s, seconds)
       let bps = @stats.bits_per_second(s.bytes, window_s)
       let sb = StringBuilder()
-      sb.write_string(@report.interval_prefix(s.id, s.start_time, s.end_time))
+      sb.write_string(@report.interval_prefix(s.id, 0.0, window_s))
       sb.write_string(@report.pad_right(@report.fmt_bytes(s.bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
       if cfg.reverse {
-        sb.write_string("  0.000 ms  0/\{s.packets} (0.00%)    sender")
+        sb.write_string("  0.000 ms  0/\{peer_packets(s)} (0.00%)    sender")
       } else {
-        let sent_pkts = total_packets(st) - total_omit_packets(omit_base)
-        sb.write_string(udp_receiver_summary(s.jitter, sent_pkts, s.packets))
+        let sent_pkts = total_packets(st)
+        sb.write_string(
+          udp_receiver_summary(s.jitter, sent_pkts, peer_packets(s)),
+        )
       }
       println(sb.to_string())
     }
   } else {
     println("[ ID] Interval           Transfer     Bitrate         Retr")
     for id in st.bytes.keys() {
-      // Post-omit bytes: cumulative total minus the warm-up baseline.
-      let bytes = mget64(st.bytes, id, 0L) - omit_base.bytes_of(id)
-      let bps = @stats.bits_per_second(bytes, window)
+      let bytes = mget64(st.bytes, id, 0L)
+      let bps = @stats.bits_per_second(bytes, seconds)
       let sb = StringBuilder()
-      sb.write_string(
-        @report.interval_prefix(id, cfg.omit.to_double(), elapsed),
-      )
+      sb.write_string(@report.interval_prefix(id, 0.0, seconds))
       sb.write_string(@report.pad_right(@report.fmt_bytes(bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
       if cfg.reverse {
@@ -86,10 +69,10 @@ fn print_final(
       println(sb.to_string())
     }
     for s in server.streams {
-      let window_s = s.end_time - s.start_time
+      let window_s = peer_seconds(s, seconds)
       let bps = @stats.bits_per_second(s.bytes, window_s)
       let sb = StringBuilder()
-      sb.write_string(@report.interval_prefix(s.id, s.start_time, s.end_time))
+      sb.write_string(@report.interval_prefix(s.id, 0.0, window_s))
       sb.write_string(@report.pad_right(@report.fmt_bytes(s.bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
       if cfg.reverse {
@@ -104,6 +87,21 @@ fn print_final(
   println("")
   println("iperf Done.")
   ()
+}
+
+///|
+fn peer_seconds(stream : @ctl.StreamResult, fallback : Double) -> Double {
+  let seconds = stream.end_time - stream.start_time
+  if seconds > 0.0 || stream.bytes == 0L {
+    seconds.max(0.0)
+  } else {
+    fallback
+  }
+}
+
+///|
+fn peer_packets(stream : @ctl.StreamResult) -> Int64 {
+  (stream.packets - stream.omitted_packets).max(0L)
 }
 
 ///|
@@ -232,18 +230,8 @@ fn build_json_report(
   st : CStats,
   intervals : Array[IRecord],
   server : @ctl.Results,
-  t0 : Int64,
-  end_t : Int64,
-  omit_base : OmitBase,
+  seconds : Double,
 ) -> @json.Json {
-  let elapsed_raw = (end_t - t0).to_double() / 1000.0
-  // Clamp elapsed to >= omit so stream_entry's (end - start) is never
-  // negative (would produce negative "seconds" and a 0 bitrate in -J mode).
-  let elapsed = if elapsed_raw > cfg.omit.to_double() {
-    elapsed_raw
-  } else {
-    cfg.omit.to_double()
-  }
   let recs = intervals
     .iter()
     .map(fn(rec) { interval_entry(rec, cfg.udp, !cfg.reverse) })
@@ -252,16 +240,15 @@ fn build_json_report(
   // remote side from the EXCHANGE_RESULTS payload.
   let end_streams : Array[@json.Json] = []
   for id in st.bytes.keys() {
-    // Post-omit bytes/packets for the client-side stream entry.
     end_streams.push(
       stream_entry(
         id,
-        cfg.omit.to_double(),
-        elapsed,
-        mget64(st.bytes, id, 0L) - omit_base.bytes_of(id),
+        0.0,
+        seconds,
+        mget64(st.bytes, id, 0L),
         !cfg.reverse,
         cfg.udp,
-        mget64(st.packets, id, 0L) - omit_base.packets_of(id),
+        mget64(st.packets, id, 0L),
         mgetd(st.jitter, id, 0.0),
         0L,
         -1L,
@@ -269,39 +256,61 @@ fn build_json_report(
     )
   }
   let mut peer_bytes : Int64 = 0L
-  let mut peer_packets : Int64 = 0L
+  let mut remote_packets = 0L
+  let mut remote_seconds = 0.0
   let mut peer_jitter : Double = 0.0
   for s in server.streams {
+    let duration = peer_seconds(s, seconds)
+    let packets = peer_packets(s)
+    let lost = if s.errors < 0L {
+      s.errors
+    } else {
+      (s.errors - s.omitted_errors).max(0L)
+    }
     end_streams.push(
       stream_entry(
         s.id,
-        s.start_time,
-        s.end_time,
+        0.0,
+        duration,
         s.bytes,
         cfg.reverse,
         cfg.udp,
-        s.packets,
+        packets,
         s.jitter,
-        s.errors,
+        lost,
         s.retransmits,
       ),
     )
     peer_bytes += s.bytes
-    peer_packets += s.packets
+    remote_packets += packets
+    remote_seconds = remote_seconds.max(duration)
     peer_jitter = s.jitter
   }
-  let local_bytes = total_bytes(st) - total_omit_bytes(omit_base)
-  let local_packets = total_packets(st) - total_omit_packets(omit_base)
-  let (sent_bytes, sent_packets, recv_bytes, recv_packets, recv_jitter) = if cfg.reverse {
+  let local_bytes = total_bytes(st)
+  let local_packets = total_packets(st)
+  let (
+    sent_bytes,
+    sent_packets,
+    sent_seconds,
+    recv_bytes,
+    recv_packets,
+    recv_seconds,
+    recv_jitter,
+  ) = if cfg.reverse {
     (
       peer_bytes,
-      peer_packets,
+      remote_packets,
+      remote_seconds,
       local_bytes,
       local_packets,
+      seconds,
       mgetd(st.jitter, 1, 0.0),
     )
   } else {
-    (local_bytes, local_packets, peer_bytes, peer_packets, peer_jitter)
+    (
+      local_bytes, local_packets, seconds, peer_bytes, remote_packets, remote_seconds,
+      peer_jitter,
+    )
   }
   let lost = (sent_packets - recv_packets).max(0L)
   let cpu = obj([
@@ -318,8 +327,8 @@ fn build_json_report(
       "sum_sent",
       stream_entry(
         -1,
-        cfg.omit.to_double(),
-        elapsed,
+        0.0,
+        sent_seconds,
         sent_bytes,
         true,
         cfg.udp,
@@ -333,8 +342,8 @@ fn build_json_report(
       "sum_received",
       stream_entry(
         -1,
-        cfg.omit.to_double(),
-        elapsed,
+        0.0,
+        recv_seconds,
         recv_bytes,
         false,
         cfg.udp,

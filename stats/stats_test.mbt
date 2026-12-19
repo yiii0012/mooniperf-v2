@@ -115,3 +115,31 @@ test "target_datagrams survives the Int64 product overflow" {
   assert_eq(@stats.target_datagrams(0L, 1000000L, 8192), 0L)
   assert_eq(@stats.target_datagrams(60000L, 1000000L, 8192), 915L)
 }
+
+///|
+test "transfer counters separate warm-up from the exact measurement boundary" {
+  let counts = @stats.TransferCounter::new(1000L)
+  counts.record(999L, 2000L, 2L)
+  assert_eq(counts.bytes, 0L)
+  assert_eq(counts.packets, 0L)
+  counts.record(1000L, 300L, 1L)
+  counts.record(1100L, 600L, 2L)
+  assert_eq(counts.warmup_bytes, 2000L)
+  assert_eq(counts.warmup_packets, 2L)
+  assert_eq(counts.bytes, 900L)
+  assert_eq(counts.packets, 3L)
+}
+
+///|
+test "post-omit jitter starts fresh without resetting UDP sequence numbers" {
+  let r = @stats.UdpReceiver::new()
+  r.set_omitting(true)
+  r.on_datagram(1L, 0.0, 100)
+  r.on_datagram(2L, 0.160, 100)
+  assert_true(r.jitter_ms() > 0.0)
+  r.set_omitting(false)
+  r.on_datagram(3L, 0.250, 100)
+  assert_eq(r.jitter_ms(), 0.0)
+  assert_eq(r.cnt_error, 0L)
+  assert_eq(r.packet_count, 3L)
+}

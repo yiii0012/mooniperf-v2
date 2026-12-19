@@ -75,6 +75,8 @@ C→S  IPERF_DONE (16)
 `server_output_json`）与 `streams` 数组。流对象字段：
 `id`、`bytes`、`retransmits`、`jitter`、`errors`、`omitted_errors`、
 `packets`、`omitted_packets`、`start_time`、`end_time`。
+从 v0.1.10 起，`bytes` 与 `packets` 只包含预热后的数据，`start_time` 为 `0`，
+`end_time` 为测量时长。接收带 `omitted_packets` 的对端结果时，从包数中扣除该值。
 客户端先发自己的结果、再读服务器的；服务器相反。
 
 ## UDP

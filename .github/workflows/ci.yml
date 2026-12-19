@@ -104,3 +104,4 @@ jobs:
           if [ -z "$exe" ]; then echo 'built CLI not found'; exit 1; fi
           echo "binary: $exe"
           bash scripts/interop.sh "$exe" "$(command -v iperf3)" 15601
+          python3 scripts/omit_smoke.py "$exe" --reference "$(command -v iperf3)"
