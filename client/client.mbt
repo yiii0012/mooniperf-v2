@@ -13,7 +13,7 @@
 
 ///|
 /// Version string announced in parameters and reports.
-pub const VERSION : String = "mooniperf 0.1.8"
+pub const VERSION : String = "mooniperf 0.1.9"
 
 ///|
 pub(all) struct ClientConfig {
@@ -201,9 +201,8 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
   let effective_time = if cfg.time > 0 { cfg.time } else { 86400 }
   let deadline = t0 + (cfg.omit + effective_time).to_int64() * 1000L
   let omit_end = t0 + cfg.omit.to_int64() * 1000L
-  // Byte/block limits are totals across streams, split per stream like iperf3.
+  // Each sender has its own share of the transfer limits.
   let per_stream_bytes = split_limit(cfg.num_bytes, cfg.parallel)
-  let per_stream_blocks = split_limit(cfg.blockcount, cfg.parallel)
   let st = CStats::new()
   let q : @aqueue.Queue[CMsg] = @aqueue.Queue(kind=@aqueue.Kind::Unbounded)
   let rq : @async.Queue[RMsg] = @aqueue.Queue(kind=@aqueue.Kind::Unbounded)
@@ -227,7 +226,17 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
             )
           } else {
             spawn_udp_sender(
-              g, q, ds, addr, 1, blksize, br, t0, deadline, per_stream_bytes, per_stream_blocks,
+              g,
+              q,
+              ds,
+              addr,
+              1,
+              blksize,
+              br,
+              t0,
+              deadline,
+              cfg.num_bytes,
+              cfg.blockcount,
             )
           }
         None => ()
@@ -241,7 +250,15 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
           spawn_tcp_receiver(g, q, c, id, blksize)
         } else {
           spawn_tcp_sender(
-            g, q, c, id, t0, deadline, blksize, per_stream_bytes, per_stream_blocks,
+            g,
+            q,
+            c,
+            id,
+            t0,
+            deadline,
+            blksize,
+            per_stream_bytes,
+            stream_block_limit(cfg.blockcount, streams.length(), i),
             br,
           )
         }
@@ -365,6 +382,18 @@ fn split_limit(total : Int64, streams : Int32) -> Int64 {
   } else {
     per
   }
+}
+
+///|
+/// Split a positive block budget exactly, giving the first streams the
+/// remainder. Some(0) means this stream sends no blocks.
+fn stream_block_limit(total : Int64, streams : Int32, index : Int32) -> Int64? {
+  if total <= 0L {
+    return None
+  }
+  let count = streams.to_int64()
+  let extra = if index.to_int64() < total % count { 1L } else { 0L }
+  Some(total / count + extra)
 }
 
 ///|
@@ -495,13 +524,11 @@ fn absorb(msg : CMsg, st : CStats) -> Unit {
     CMsg::Prog(id, b, pk) => {
       st.bytes[id] = b
       st.packets[id] = pk
-      st.done[id] = false
     }
     CMsg::UdpProg(id, b, pk, j) => {
       st.bytes[id] = b
       st.packets[id] = pk
       st.jitter[id] = j
-      st.done[id] = false
     }
     CMsg::Done(id) => st.done[id] = true
   }
@@ -530,9 +557,6 @@ fn copy_stats(src : CStats, dst : CStats) -> Unit {
   }
   for id in src.jitter.keys() {
     dst.jitter[id] = mgetd(src.jitter, id, 0.0)
-  }
-  for id in src.done.keys() {
-    dst.done[id] = mgetb(src.done, id, false)
   }
   ()
 }
@@ -602,7 +626,7 @@ fn spawn_tcp_sender(
   deadline : Int64,
   blksize : Int32,
   byte_limit : Int64,
-  block_limit : Int64,
+  block_limit : Int64?,
   bitrate : Int64,
 ) -> Unit {
   g.spawn_bg(
@@ -615,7 +639,7 @@ fn spawn_tcp_sender(
         if byte_limit > 0L && sent >= byte_limit {
           break
         }
-        if block_limit > 0L && blocks >= block_limit {
+        if block_limit is Some(limit) && blocks >= limit {
           break
         }
         // Paced mode: send whatever the schedule allows right now, then
@@ -851,6 +875,7 @@ async fn reporter_loop(
   let interval_ms = (cfg.interval * 1000.0).to_int64()
   let interval_ms = if interval_ms < 1L { 1L } else { interval_ms }
   let mut next = t0 + interval_ms
+  let stream_count = if cfg.udp { 1 } else { cfg.parallel }
   while @async.now() < deadline {
     @async.sleep(25)
     drain(q, st)
@@ -866,9 +891,14 @@ async fn reporter_loop(
       }
       omit_captured = true
     }
-    // Limits reached -> stop early like the senders do.
-    let limit_hit = (cfg.num_bytes > 0L && total_bytes(st) >= cfg.num_bytes) ||
-      (cfg.blockcount > 0L && total_packets(st) >= cfg.blockcount)
+    // Forward senders enforce their own limits. Wait for their final counters
+    // even when a byte limit rounds to a different total across streams.
+    let finished = if cfg.reverse {
+      (cfg.num_bytes > 0L && total_bytes(st) >= cfg.num_bytes) ||
+        (cfg.blockcount > 0L && total_packets(st) >= cfg.blockcount)
+    } else {
+      st.done.length() == stream_count
+    }
     let now = @async.now()
     while now >= next && next < deadline {
       let start = next - interval_ms
@@ -898,19 +928,21 @@ async fn reporter_loop(
           sb.write_string(@report.fmt_bps(d.bits_per_second))
           println(sb.to_string())
         }
-        records.push({
-          socket: id,
-          start: (start - t0).to_double() / 1000.0,
-          end: (end - t0).to_double() / 1000.0,
-          bytes: d.bytes,
-          packets: d.packets,
-          omitted,
-        })
+        if cfg.json {
+          records.push({
+            socket: id,
+            start: (start - t0).to_double() / 1000.0,
+            end: (end - t0).to_double() / 1000.0,
+            bytes: d.bytes,
+            packets: d.packets,
+            omitted,
+          })
+        }
         snaps[id] = LastSnap::new(end, cur_bytes, cur_pkts)
       }
       next += interval_ms
     }
-    if limit_hit {
+    if finished {
       break
     }
   }
@@ -1018,14 +1050,6 @@ fn mget64(m : Map[Int32, Int64], k : Int32, d : Int64) -> Int64 {
 
 ///|
 fn mgetd(m : Map[Int32, Double], k : Int32, d : Double) -> Double {
-  match m.get(k) {
-    Some(v) => v
-    None => d
-  }
-}
-
-///|
-fn mgetb(m : Map[Int32, Bool], k : Int32, d : Bool) -> Bool {
   match m.get(k) {
     Some(v) => v
     None => d

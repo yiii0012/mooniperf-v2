@@ -1,6 +1,6 @@
 name = "yiii0012/mooniperf"
 
-version = "0.1.8"
+version = "0.1.9"
 
 import {
   "moonbitlang/async@0.22.10",
@@ -8,7 +8,7 @@ import {
 
 readme = "README.md"
 
-repository = "https://github.com/yiii0012/mooniperf"
+repository = "https://github.com/yiii0012/mooniperf-v2"
 
 license = "Apache-2.0"
 

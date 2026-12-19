@@ -37,8 +37,17 @@ fn print_final(
       )
       sb.write_string(@report.pad_right(@report.fmt_bytes(bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
-      sb.write_string("  0.000 ms  0/\{pkts} (0.00%)")
-      sb.write_string("    sender")
+      if cfg.reverse {
+        let sent_pkts = if server.streams.length() > 0 {
+          server.streams[0].packets
+        } else {
+          pkts
+        }
+        let jitter = mgetd(st.jitter, id, 0.0)
+        sb.write_string(udp_receiver_summary(jitter, sent_pkts, pkts))
+      } else {
+        sb.write_string("  0.000 ms  0/\{pkts} (0.00%)    sender")
+      }
       println(sb.to_string())
     }
     for s in server.streams {
@@ -48,22 +57,12 @@ fn print_final(
       sb.write_string(@report.interval_prefix(s.id, s.start_time, s.end_time))
       sb.write_string(@report.pad_right(@report.fmt_bytes(s.bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
-      sb.write_string("  \{@report.fixed(s.jitter, 3)} ms")
-      // iperf3 derives the final loss from sent - received (both post-omit).
-      let sent_pkts = total_packets(st) - total_omit_packets(omit_base)
-      let recv_pkts = s.packets
-      let lost = if sent_pkts - recv_pkts < 0L {
-        0L
+      if cfg.reverse {
+        sb.write_string("  0.000 ms  0/\{s.packets} (0.00%)    sender")
       } else {
-        sent_pkts - recv_pkts
+        let sent_pkts = total_packets(st) - total_omit_packets(omit_base)
+        sb.write_string(udp_receiver_summary(s.jitter, sent_pkts, s.packets))
       }
-      let pct = if sent_pkts > 0L {
-        lost.to_double() / sent_pkts.to_double() * 100.0
-      } else {
-        0.0
-      }
-      sb.write_string("  \{lost}/\{sent_pkts} (\{@report.fixed(pct, 2)}%)")
-      sb.write_string("    receiver")
       println(sb.to_string())
     }
   } else {
@@ -78,8 +77,12 @@ fn print_final(
       )
       sb.write_string(@report.pad_right(@report.fmt_bytes(bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
-      sb.write_string(@report.pad_left("0", 8))
-      sb.write_string("             sender")
+      if cfg.reverse {
+        sb.write_string("                  receiver")
+      } else {
+        sb.write_string(@report.pad_left("0", 8))
+        sb.write_string("             sender")
+      }
       println(sb.to_string())
     }
     for s in server.streams {
@@ -89,13 +92,33 @@ fn print_final(
       sb.write_string(@report.interval_prefix(s.id, s.start_time, s.end_time))
       sb.write_string(@report.pad_right(@report.fmt_bytes(s.bytes), 13))
       sb.write_string(@report.fmt_bps(bps))
-      sb.write_string("                  receiver")
+      if cfg.reverse {
+        sb.write_string(@report.pad_left("0", 8))
+        sb.write_string("             sender")
+      } else {
+        sb.write_string("                  receiver")
+      }
       println(sb.to_string())
     }
   }
   println("")
   println("iperf Done.")
   ()
+}
+
+///|
+fn udp_receiver_summary(
+  jitter : Double,
+  sent : Int64,
+  received : Int64,
+) -> String {
+  let lost = (sent - received).max(0L)
+  let pct = if sent > 0L {
+    lost.to_double() / sent.to_double() * 100.0
+  } else {
+    0.0
+  }
+  "  \{@report.fixed(jitter, 3)} ms  \{lost}/\{sent} (\{@report.fixed(pct, 2)}%)    receiver"
 }
 
 ///|
@@ -245,9 +268,9 @@ fn build_json_report(
       ),
     )
   }
-  let mut recv_bytes : Int64 = 0L
-  let mut recv_packets : Int64 = 0L
-  let mut recv_jitter : Double = 0.0
+  let mut peer_bytes : Int64 = 0L
+  let mut peer_packets : Int64 = 0L
+  let mut peer_jitter : Double = 0.0
   for s in server.streams {
     end_streams.push(
       stream_entry(
@@ -263,18 +286,24 @@ fn build_json_report(
         s.retransmits,
       ),
     )
-    recv_bytes += s.bytes
-    recv_packets += s.packets
-    recv_jitter = s.jitter
+    peer_bytes += s.bytes
+    peer_packets += s.packets
+    peer_jitter = s.jitter
   }
-  // iperf3-style final loss: sent - received (both post-omit).
-  let sent_packets = total_packets(st) - total_omit_packets(omit_base)
-  let lost = if sent_packets - recv_packets < 0L {
-    0L
+  let local_bytes = total_bytes(st) - total_omit_bytes(omit_base)
+  let local_packets = total_packets(st) - total_omit_packets(omit_base)
+  let (sent_bytes, sent_packets, recv_bytes, recv_packets, recv_jitter) = if cfg.reverse {
+    (
+      peer_bytes,
+      peer_packets,
+      local_bytes,
+      local_packets,
+      mgetd(st.jitter, 1, 0.0),
+    )
   } else {
-    sent_packets - recv_packets
+    (local_bytes, local_packets, peer_bytes, peer_packets, peer_jitter)
   }
-  let sent_bytes = total_bytes(st) - total_omit_bytes(omit_base)
+  let lost = (sent_packets - recv_packets).max(0L)
   let cpu = obj([
     pair("host_total", jnum(0.0)),
     pair("host_user", jnum(0.0)),
@@ -292,7 +321,7 @@ fn build_json_report(
         cfg.omit.to_double(),
         elapsed,
         sent_bytes,
-        !cfg.reverse,
+        true,
         cfg.udp,
         sent_packets,
         0.0,
@@ -307,9 +336,9 @@ fn build_json_report(
         cfg.omit.to_double(),
         elapsed,
         recv_bytes,
-        cfg.reverse,
+        false,
         cfg.udp,
-        recv_packets,
+        recv_packets + lost,
         recv_jitter,
         lost,
         -1L,

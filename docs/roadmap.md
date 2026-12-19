@@ -26,7 +26,8 @@ v0.1 已交付的能力见 [README](../README.md)。以下按优先级列出后�
   自测通过。v0.1.8 在 CLI 层启用 `-R`。与真实 iperf3 的 `-R` 互操作
   在 Windows 事件循环（moonbitlang/async 0.22.x）下存在两个已知边界
   问题（已连接 UDP 套接字数据报不投递；多 socket 并发挂起读时控制连接
-  读事件不能唤醒事件循环），mooniperf↔mooniperf 不受影响。
+  读事件不能唤醒事件循环）。v0.1.9 复测时，Windows 上的 mooniperf 自回环
+  也出现 TCP 和 UDP 反向测试超时。
 
 ## 更远
 

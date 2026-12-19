@@ -1,8 +1,8 @@
 # MoonIperf
 
-[![CI](https://github.com/yiii0012/mooniperf/actions/workflows/ci.yml/badge.svg)](https://github.com/yiii0012/mooniperf/actions/workflows/ci.yml)
+[![CI](https://github.com/yiii0012/mooniperf-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/yiii0012/mooniperf-v2/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![mooncakes.io](https://img.shields.io/badge/mooncakes-yiii0012%2Fmooniperf-8A2BE2)](https://mooncakes.io/docs/#/yiii0012/mooniperf/)
+[![mooncakes.io](https://img.shields.io/badge/mooncakes-yiii0012%2Fmooniperf-8A2BE2)](https://mooncakes.io/docs/yiii0012/mooniperf)
 
 **iperf3 兼容的网络吞吐量测量工具，纯 MoonBit 实现（无 C FFI 绑定）。**
 
@@ -44,7 +44,7 @@ CLI 误用拒绝与 `-J` 合法性检查）。自 v0.1.4 起，这套互操作�
 
 已知边界：第三方 iperf3 客户端用 `-u -P>1` 打 mooniperf 服务器时，
 多余流的握手会被应答、数据被并入单流统计，但结果只回报一条流（见
-[已知限制](#已知限制-v011)）。
+[已知限制](#已知限制)）。
 
 ## 基准（同机回环，Windows 11，Ryzen 7 8845H，MoonBit native 后端）
 
@@ -97,7 +97,7 @@ CLI 误用拒绝与 `-J` 合法性检查）。自 v0.1.4 起，这套互操作�
 | 报告参数 | `-i 0.5` 小数间隔 + `-O 1` 预热，自互通 | 通过 |
 | CLI 误用 | 连不上端口、`-b 垃圾值`、`-s -c` 同用、缺模式、`-i 0`、UDP `-l 4` | 均以非零退出码拒绝 |
 
-单元测试另有 58 项覆盖：封帧编解码、cookie、流 id 序列、限速解析（含
+单元测试另有 60 项覆盖：封帧编解码、cookie、流 id 序列、限速解析（含
 K/M/G/T 与越界拒绝）、Int64 溢出防护、RFC 1889 抖动/乱序、JSON 结果
 编解码与格式化、`-O` 预热基线减法的回归测试，以及负长度/参数校验等
 安全防护测试。
@@ -155,6 +155,7 @@ bash examples/loopback_demo.sh
 -t, --time <n>         测试时长/秒（默认 10，上限 86400；-t/-n/-k 三选一）
 -i, --interval <n>     报告间隔/秒（默认 1）
 -P, --parallel <n>     并行数据连接数（TCP，默认 1；UDP 单流）
+-R, --reverse          反向模式，由服务器发送数据
 -u, --udp              使用 UDP
 -b, --bitrate <n>[KMGT] 目标速率 bits/s（UDP 默认同 iperf3 UDP_RATE = 1024^2，
                         `-b 0` 不限速；TCP 同样生效；后缀为十进制倍率，
@@ -195,11 +196,10 @@ bash examples/loopback_demo.sh
   与真实 iperf3 双向验证。
 - 时钟来自事件循环（毫秒精度），UDP 报文头的时间戳分辨率受此限制。
 
-## 已知限制（v0.1.8）
+## 已知限制
 
-- `-R`（反向模式）：mooniperf↔mooniperf 已启用并通过自测。与真实 iperf3
-  的 `-R` 互操作在 Windows 事件循环下存在边界问题（已连接 UDP 数据报不
-  投递、多 socket 并发读时控制连接死锁），详见
+- `-R`（反向模式）：Windows 上与真实 iperf3 互操作或进行 mooniperf 自回环时，
+  TCP 和 UDP 均可能超时。已知的事件循环限制见
   [docs/roadmap.md](docs/roadmap.md)。
 - **UDP 单流**：`-u` 与 `-P>1` 组合时客户端会忽略 `-P`（打印提示）。
   第三方 iperf3 客户端的 `-u -P>1`：多余流的握手会被应答、数据并入单流
@@ -212,7 +212,7 @@ bash examples/loopback_demo.sh
 
 ```bash
 moon check   # 类型检查（0 警告）
-moon test    # 58 个单元测试（协议编解码、RFC 1889 抖动、边界与格式化）
+moon test    # 60 个单元测试（协议编解码、RFC 1889 抖动、边界与格式化）
 moon build   # 构建 CLI
 
 # 与真实 iperf3 的互操作矩阵（CI 的 interop 任务同款，需本机装有 iperf3）

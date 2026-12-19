@@ -7,7 +7,7 @@
 # other in client mode, and requires BOTH sides to finish cleanly (client
 # exit 0; the server must stay alive for the next case). Mirrors the matrix
 # documented in docs/protocol.md (iperf 3.1.3, 2026-11-21/22).
-set -u
+set -uo pipefail
 
 MI=$1
 I3=$2
@@ -62,15 +62,16 @@ start_server() {
   fi
 }
 
-# Validate JSON read on stdin. CI runners have python3; some Windows setups
-# only expose `python`.
+# Require a completed JSON report, including successful transfer stats.
 json_ok() {
+  local validate='import json, sys; report = json.load(sys.stdin); sys.exit("error" in report or not report.get("end"))'
   if command -v python3 >/dev/null 2>&1; then
-    python3 -m json.tool >/dev/null 2>&1
+    python3 -I -c "$validate"
   elif command -v python >/dev/null 2>&1; then
-    python -I -m json.tool >/dev/null 2>&1
+    python -I -c "$validate"
   else
-    cat >/dev/null && return 0
+    echo 'Python is required to validate JSON reports' >&2
+    return 1
   fi
 }
 
@@ -119,10 +120,7 @@ expect_zero "--get-server-output" "$I3" -c 127.0.0.1 -p "$PORT" -t 2 --get-serve
 
 # --- -J report must be valid JSON ---
 echo "== -J report validity =="
-cleanup
-"$I3" -s -p "$PORT" >/dev/null 2>&1 &
-srv_pid=$!
-sleep 1
+start_server "$I3"
 if "$MI" -c 127.0.0.1 -p "$PORT" -t 2 -J 2>/dev/null | json_ok; then
   pass=$((pass + 1))
   echo "  ok  mooniperf -J parses as JSON"
@@ -130,7 +128,8 @@ else
   fail=$((fail + 1))
   echo "  FAIL mooniperf -J parses as JSON"
 fi
-if "$MI" -c 127.0.0.1 -p "$PORT" -t 2 2>/dev/null >/dev/null && "$I3" -c 127.0.0.1 -p "$PORT" -t 2 -J 2>/dev/null | json_ok; then
+start_server "$MI"
+if "$I3" -c 127.0.0.1 -p "$PORT" -t 2 -J 2>/dev/null | json_ok; then
   pass=$((pass + 1))
   echo "  ok  iperf3 -J parses as JSON (driving mooniperf)"
 else

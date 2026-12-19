@@ -8,6 +8,7 @@ on:
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       # Report every platform independently instead of cancelling the rest.
       fail-fast: false
@@ -65,14 +66,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & $exe -c 127.0.0.1 -p 15201 -u -b 2M -t 2
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & $exe -c 127.0.0.1 -p 15201 -t 2 -J | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($case in @(@{ Blocks = 5; Streams = 2 }, @{ Blocks = 1; Streams = 3 })) {
+            $json = & $exe -c 127.0.0.1 -p 15201 -k $case.Blocks -P $case.Streams -l 16K -J
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $report = $json | ConvertFrom-Json
+            if ($report.end.sum_sent.bytes -ne ($case.Blocks * 16KB)) {
+              throw "Unexpected byte count for -k $($case.Blocks) -P $($case.Streams)"
+            }
+          }
           Stop-Process -Id $srv.Id -Force
 
   # Cross-implementation matrix against the reference iperf3, per
   # docs/protocol.md: mooniperf drives a real iperf3 server and vice versa.
   interop:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -92,7 +100,7 @@ jobs:
 
       - name: Cross-implementation interop matrix
         run: |
-          exe=$(find _build -type f -path '*build/cmd/main/main.exe' | head -1)
+          exe=$(find _build -type f \( -path '*build/cmd/main/main' -o -path '*build/cmd/main/main.exe' \) -print -quit)
           if [ -z "$exe" ]; then echo 'built CLI not found'; exit 1; fi
           echo "binary: $exe"
           bash scripts/interop.sh "$exe" "$(command -v iperf3)" 15601
