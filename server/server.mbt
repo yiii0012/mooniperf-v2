@@ -89,9 +89,8 @@ priv enum SMsg {
 }
 
 ///|
-/// Run the accept loop forever. Only returns (nonzero) if the listening
-/// sockets cannot be created.
-pub async fn run_server(port : Int32) -> Int32 {
+/// Serve tests until stopped, or exit after one completed test in one-off mode.
+pub async fn run_server(port : Int32, one_off? : Bool = false) -> Int32 {
   let addr = match
     (Some(@socket.Addr::parse("0.0.0.0:\{port}")) catch { _ => None }) {
     Some(a) => a
@@ -101,13 +100,18 @@ pub async fn run_server(port : Int32) -> Int32 {
     }
   }
   let listener = @socket.TcpServer(addr, reuse_addr=true)
+  defer listener.close()
   let udp = @socket.UdpServer(addr)
+  defer udp.close()
   println("-----------------------------------------------------------")
   println("Server listening on \{port} (iperf3-compatible)")
   println("-----------------------------------------------------------")
   while true {
     let (conn, peer) = listener.accept()
-    handle_test(conn, peer, listener, udp)
+    let completed = handle_test(conn, peer, listener, udp)
+    if one_off && completed {
+      break
+    }
   }
   0
 }
@@ -119,13 +123,19 @@ async fn handle_test(
   peer : @socket.Addr,
   listener : @socket.TcpServer,
   udp : @socket.UdpServer,
-) -> Unit {
+) -> Bool {
+  defer conn.close()
+  let streams : Array[@socket.Tcp] = []
+  defer {
+    for stream in streams {
+      stream.close()
+    }
+  }
   println("Accepted connection from \{peer.to_string()}")
   let cookie = match @wire.read_cookie(conn) {
     Some(c) => c
     None => {
-      conn.close()
-      return
+      return false
     }
   }
   @wire.write_state(conn, @ctl.PARAM_EXCHANGE)
@@ -138,8 +148,7 @@ async fn handle_test(
       // protocol-aware client can print a real message.
       @wire.write_state(conn, @ctl.SERVER_ERROR)
       conn.write(@ctl.encode_server_error_body(114, 0))
-      conn.close()
-      return
+      return false
     }
   }
   let params = @ctl.Params::from_json(params_json)
@@ -152,8 +161,7 @@ async fn handle_test(
   if param_err {
     @wire.write_state(conn, @ctl.SERVER_ERROR)
     conn.write(@ctl.encode_server_error_body(114, 0))
-    conn.close()
-    return
+    return false
   }
   let blksize = params.blocksize()
   // v0.1 measures UDP with a single stream (one handshake, one receiver);
@@ -162,6 +170,7 @@ async fn handle_test(
   // from deadlocking the server (documented limitation, see docs/roadmap.md).
   let nstreams = if params.udp { 1 } else { params.parallel }
   let q : @aqueue.Queue[SMsg] = @aqueue.Queue(kind=@aqueue.Kind::Unbounded)
+  let mut completed = false
   let _ = @async.with_task_group(g => {
     // --- stream acquisition ---
     if params.udp {
@@ -217,7 +226,6 @@ async fn handle_test(
     // receiving this state byte (iperf3 iperf_server_api.c order).
     @wire.write_state(conn, @ctl.CREATE_STREAMS)
     // Collect every stream (blocking gets).
-    let streams : Array[@socket.Tcp] = []
     let mut udp_peer : @socket.Addr? = None
     let mut got = 0
     while got < nstreams {
@@ -299,6 +307,9 @@ async fn handle_test(
         }
       }
     }
+    if !ok {
+      return
+    }
     let test_end = @async.now()
     let measured_end = if params.reverse {
       test_end.min(deadline)
@@ -336,12 +347,10 @@ async fn handle_test(
     @wire.write_state(conn, @ctl.DISPLAY_RESULTS)
     println(summary)
     // Client closes the data sockets around now; IPERF_DONE follows.
-    let _ = @wire.read_state(conn)
-    conn.close()
+    completed = @wire.read_state(conn) == Some(@ctl.IPERF_DONE)
     g.return_immediately(())
-    let _ = ok
   })
-  ()
+  completed
 }
 
 ///|
