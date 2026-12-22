@@ -82,8 +82,8 @@ fn parse_int(s : String) -> Int32? {
 ///|
 fn parse_double(s : String) -> Double? {
   match (Ok(@string.parse_double(s)) catch { e => Err(e) }) {
-    Ok(v) => Some(v)
-    Err(_) => None
+    Ok(v) if !v.is_nan() && !v.is_inf() => Some(v)
+    _ => None
   }
 }
 
@@ -256,29 +256,30 @@ async fn main {
       }
     } else if a == "-l" || a == "--len" {
       match next_bytes(args, i) {
-        Some((v, ni)) => {
+        Some((v, ni)) if v > 0L && v <= 10485760L => {
           blksize = v.to_int()
           i = ni
         }
+        Some(_) => bad = Some("block size (-l) must be between 1 and 10485760 bytes")
         None => bad = Some("\{a} requires a size like 131072 or 128K")
       }
     } else if a == "-n" || a == "--bytes" {
       match next_bytes(args, i) {
-        Some((v, ni)) => {
+        Some((v, ni)) if v > 0L => {
           num_bytes = v
           bytes_set = true
           i = ni
         }
-        None => bad = Some("\{a} requires a size like 100M")
+        _ => bad = Some("\{a} requires a positive size like 100M")
       }
     } else if a == "-k" || a == "--blockcount" {
       match next_bytes(args, i) {
-        Some((v, ni)) => {
+        Some((v, ni)) if v > 0L => {
           blockcount = v
           blocks_set = true
           i = ni
         }
-        None => bad = Some("\{a} requires a block count like 1000M")
+        _ => bad = Some("\{a} requires a positive block count")
       }
     } else if a == "-O" || a == "--omit" {
       match next_int(args, i) {
@@ -290,11 +291,11 @@ async fn main {
       }
     } else if a == "-w" || a == "--window" {
       match next_bytes(args, i) {
-        Some((v, ni)) => {
+        Some((v, ni)) if v <= 2147483647L => {
           window = v.to_int()
           i = ni
         }
-        None => bad = Some("\{a} requires a size like 1M")
+        _ => bad = Some("\{a} requires a size up to 2147483647 bytes")
       }
     } else if a == "--get-server-output" {
       get_server_output = true
@@ -357,13 +358,8 @@ async fn main {
   if interval <= 0.0 {
     @env.exit(fail(json, "report interval (-i) must be positive"))
   }
-  if omit < 0 {
-    @env.exit(fail(json, "omit seconds (-O) must not be negative"))
-  }
-  if blksize < 0 || blksize > 10 * 1024 * 1024 {
-    @env.exit(
-      fail(json, "block size (-l) must be between 1 and 10485760 bytes"),
-    )
+  if omit < 0 || omit > 86400 {
+    @env.exit(fail(json, "omit seconds (-O) must be between 0 and 86400"))
   }
   if udp && blksize > 0 && blksize < @ctl.DATAGRAM_HEADER_SIZE {
     @env.exit(
@@ -372,6 +368,9 @@ async fn main {
         "UDP block size (-l) must be at least \{@ctl.DATAGRAM_HEADER_SIZE} bytes",
       ),
     )
+  }
+  if udp && blksize > 65507 {
+    @env.exit(fail(json, "UDP block size (-l) must be at most 65507 bytes"))
   }
   if udp && parallel > 1 {
     println(
