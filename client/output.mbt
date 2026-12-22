@@ -83,10 +83,29 @@ fn print_final(
       }
       println(sb.to_string())
     }
+    if st.bytes.length() > 1 {
+      let mut remote_bytes = 0L
+      let mut remote_seconds = 0.0
+      for stream in server.streams {
+        remote_bytes += stream.bytes
+        remote_seconds = remote_seconds.max(peer_seconds(stream, seconds))
+      }
+      print_tcp_sum(total_bytes(st), seconds, !cfg.reverse)
+      print_tcp_sum(remote_bytes, remote_seconds, cfg.reverse)
+    }
   }
   println("")
   println("iperf Done.")
   ()
+}
+
+///|
+fn print_tcp_sum(bytes : Int64, seconds : Double, sender : Bool) -> Unit {
+  let prefix = @report.sum_interval_prefix(0.0, seconds)
+  let transfer = @report.pad_right(@report.fmt_bytes(bytes), 13)
+  let bitrate = @report.fmt_bps(@stats.bits_per_second(bytes, seconds))
+  let role = if sender { "                  sender" } else { "                  receiver" }
+  println(prefix + transfer + bitrate + role)
 }
 
 ///|

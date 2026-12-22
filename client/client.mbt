@@ -669,6 +669,7 @@ fn record_interval(
 ) -> Unit {
   let start_s = (start - t0).to_double() / 1000.0
   let end_s = (end - t0).to_double() / 1000.0
+  let mut aggregate_bytes = 0L
   for id, stream in live {
     let counts = stream.counts
     let snap = if omitted {
@@ -678,6 +679,7 @@ fn record_interval(
     }
     let prior = previous.get(id).unwrap_or(@stats.Snapshot::new(start, 0L, 0L))
     let d = @stats.Delta::between(prior, snap)
+    aggregate_bytes += d.bytes
     if cfg.json {
       records.push({
         socket: id,
@@ -694,6 +696,13 @@ fn record_interval(
       println(prefix + bytes + @report.fmt_bps(d.bits_per_second))
     }
     previous[id] = snap
+  }
+  if !cfg.json && !omitted && live.length() > 1 {
+    let omit = cfg.omit.to_double()
+    let prefix = @report.sum_interval_prefix(start_s - omit, end_s - omit)
+    let bytes = @report.pad_right(@report.fmt_bytes(aggregate_bytes), 13)
+    let rate = @report.fmt_bps(@stats.bits_per_second(aggregate_bytes, end_s - start_s))
+    println(prefix + bytes + rate)
   }
 }
 

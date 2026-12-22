@@ -97,12 +97,22 @@ pub fn pad_right(s : String, w : Int32) -> String {
 ///|
 /// `[  5]   0.00-1.00   sec  ...` — the iperf3 interval prefix.
 pub fn interval_prefix(socket : Int32, start : Double, end : Double) -> String {
+  labeled_interval(socket.to_string(), start, end)
+}
+
+///|
+pub fn sum_interval_prefix(start : Double, end : Double) -> String {
+  labeled_interval("[SUM]", start, end)
+}
+
+///|
+fn labeled_interval(label : String, start : Double, end : Double) -> String {
   // Clamp end to >= start so a test that ended during the warm-up window
   // (end < start, e.g. the peer terminated before -O elapsed) does not print
   // a negative interval like "5.00-3.00 sec".
   let safe_end = if end < start { start } else { end }
   let sb = StringBuilder()
-  sb.write_string(pad_left(socket.to_string(), 5))
+  sb.write_string(pad_left(label, 5))
   sb.write_string("  ")
   sb.write_string(
     pad_right(pad_left(fixed(start, 2), 5) + "-" + fixed(safe_end, 2), 12),
