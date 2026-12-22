@@ -1,21 +1,11 @@
 ///|
 /// Boundary tests for client-side helpers (private to this package).
-test "split_limit: totals are split per stream, at least 1 each" {
-  assert_eq(split_limit(0L, 4), 0L)
-  assert_eq(split_limit(10L, 4), 2L)
-  assert_eq(split_limit(2L, 4), 1L)
-  assert_eq(split_limit(1L, 1), 1L)
-  // Stream count below 1 is clamped instead of dividing by zero.
-  assert_eq(split_limit(10L, 0), 10L)
-}
-
-///|
-test "stream_block_limit rounds shares without changing the total" {
-  assert_eq(stream_block_limit(5L, 2, 0), Some(3L))
-  assert_eq(stream_block_limit(5L, 2, 1), Some(2L))
-  assert_eq(stream_block_limit(1L, 3, 0), Some(1L))
-  assert_eq(stream_block_limit(1L, 3, 1), Some(0L))
-  assert_eq(stream_block_limit(0L, 3, 1), None)
+test "stream_limit rounds shares without changing the total" {
+  assert_eq(stream_limit(5L, 2, 0), Some(3L))
+  assert_eq(stream_limit(5L, 2, 1), Some(2L))
+  assert_eq(stream_limit(1L, 3, 0), Some(1L))
+  assert_eq(stream_limit(1L, 3, 1), Some(0L))
+  assert_eq(stream_limit(0L, 3, 1), None)
 }
 
 ///|

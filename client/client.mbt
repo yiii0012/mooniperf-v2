@@ -154,7 +154,6 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
   let omit_end = t0 + cfg.omit.to_int64() * 1000L
   let deadline = omit_end + effective_time.to_int64() * 1000L
   // Each sender has its own share of the transfer limits.
-  let per_stream_bytes = split_limit(cfg.num_bytes, cfg.parallel)
   let live : Map[Int32, ClientStream] = Map([])
   let stream_count = if cfg.udp { 1 } else { streams.length() }
   for index in 0..<stream_count {
@@ -213,8 +212,8 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
             t0,
             deadline,
             blksize,
-            per_stream_bytes,
-            stream_block_limit(cfg.blockcount, streams.length(), i),
+            stream_limit(cfg.num_bytes, streams.length(), i),
+            stream_limit(cfg.blockcount, streams.length(), i),
             br,
           )
         }
@@ -298,24 +297,9 @@ fn send_bitrate(bandwidth : Int64, udp : Bool) -> Int64 {
 }
 
 ///|
-/// Split a total limit across streams (at least 1 per stream).
-fn split_limit(total : Int64, streams : Int32) -> Int64 {
-  if total <= 0L {
-    return 0L
-  }
-  let s = if streams < 1 { 1 } else { streams }
-  let per = total / s.to_int64()
-  if per < 1L {
-    1L
-  } else {
-    per
-  }
-}
-
-///|
-/// Split a positive block budget exactly, giving the first streams the
-/// remainder. Some(0) means this stream sends no blocks.
-fn stream_block_limit(total : Int64, streams : Int32, index : Int32) -> Int64? {
+/// Split the byte or block budget exactly across the active streams.
+/// A zero share is distinct from an unlimited stream.
+fn stream_limit(total : Int64, streams : Int32, index : Int32) -> Int64? {
   if total <= 0L {
     return None
   }
@@ -488,7 +472,7 @@ fn spawn_tcp_sender(
   t0 : Int64,
   deadline : Int64,
   blksize : Int32,
-  byte_limit : Int64,
+  byte_limit : Int64?,
   block_limit : Int64?,
   bitrate : Int64,
 ) -> Unit {
@@ -501,7 +485,13 @@ fn spawn_tcp_sender(
         if now >= deadline {
           break
         }
-        if byte_limit > 0L && counts.bytes >= byte_limit {
+        let length = match byte_limit {
+          Some(limit) if now >= counts.measurement_start =>
+            (limit - counts.bytes).min(blksize.to_int64()).to_int()
+          Some(0L) => 0
+          _ => blksize
+        }
+        if length == 0 {
           break
         }
         if block_limit is Some(limit) && counts.packets >= limit {
@@ -514,8 +504,8 @@ fn spawn_tcp_sender(
             continue
           }
         }
-        c.write(pattern)
-        counts.record(now, blksize.to_int64(), 1L)
+        c.write(pattern[:length])
+        counts.record(now, length.to_int64(), 1L)
       }
       stream.finished_at = Some(@async.now())
     },
