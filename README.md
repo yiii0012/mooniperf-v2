@@ -158,6 +158,7 @@ bash examples/loopback_demo.sh
 -1, --one-off          服务端在完成一次测试后退出
 -c, --client <host>    客户端模式，连接 <host>
 -p, --port <n>         端口（默认 5201）
+--connect-timeout <ms>  客户端建立 TCP 连接的最长等待时间
 -t, --time <n>         测试时长/秒（默认 10，上限 86400；-t/-n/-k 三选一）
 -i, --interval <n>     报告间隔/秒（默认 1）
 -P, --parallel <n>     并行数据连接数（TCP，默认 1；UDP 单流）

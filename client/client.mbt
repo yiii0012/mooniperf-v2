@@ -79,7 +79,7 @@ priv struct IRecord {
 
 ///|
 /// Run a client test; returns the process exit code.
-pub async fn run_client(cfg : ClientConfig) -> Int32 {
+pub async fn run_client(cfg : ClientConfig, connect_timeout? : Int32) -> Int32 {
   if !cfg.json {
     println("Connecting to host \{cfg.host}, port \{cfg.port}")
   }
@@ -91,39 +91,43 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
       return 1
     }
   }
-  let conn = @socket.Tcp::connect(addr)
+  let conn = connect_tcp(addr, connect_timeout)
+  defer conn.close()
   let cookie = @ctl.new_cookie()
   @wire.write_cookie(conn, cookie)
   let blksize = effective_blksize(cfg)
   // PARAM_EXCHANGE: answer with our parameters.
   if !expect_state(conn, @ctl.PARAM_EXCHANGE, cfg.json) {
-    conn.close()
     return 1
   }
   let params = build_params(cfg, blksize)
   @wire.write_json_msg(conn, params.to_json())
   // CREATE_STREAMS: open the data connections.
   if !expect_state(conn, @ctl.CREATE_STREAMS, cfg.json) {
-    conn.close()
     return 1
   }
   let streams : Array[@socket.Tcp] = []
   let mut udp_sock : @socket.UdpServer? = None
+  let mut data_closed = false
+  defer {
+    if !data_closed {
+      cleanup_streams(streams, udp_sock)
+    }
+  }
   if cfg.udp {
     match udp_handshake(addr) {
       Some(ds) => udp_sock = Some(ds)
       None => {
         err_line(cfg.json, "UDP handshake failed")
-        conn.close()
         return 1
       }
     }
   } else {
     let mut i = 0
     while i < cfg.parallel {
-      let c = @socket.Tcp::connect(addr)
-      @wire.write_cookie(c, cookie)
+      let c = connect_tcp(addr, connect_timeout)
       streams.push(c)
+      @wire.write_cookie(c, cookie)
       if !cfg.json {
         let id = @ctl.stream_id(i + 1)
         println(
@@ -135,13 +139,9 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
   }
   // TEST_START then TEST_RUNNING from the server.
   if !expect_state(conn, @ctl.TEST_START, cfg.json) {
-    cleanup_streams(streams, udp_sock)
-    conn.close()
     return 1
   }
   if !expect_state(conn, @ctl.TEST_RUNNING, cfg.json) {
-    cleanup_streams(streams, udp_sock)
-    conn.close()
     return 1
   }
   if !cfg.json {
@@ -227,6 +227,7 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
     let seconds = (end_t - omit_end).max(0L).to_double() / 1000.0
     // --- close data sockets, then TEST_END ---
     cleanup_streams(streams, udp_sock)
+    data_closed = true
     @wire.write_state(conn, @ctl.TEST_END)
     // --- EXCHANGE_RESULTS: client sends its results first ---
     let code2 = if !expect_state(conn, @ctl.EXCHANGE_RESULTS, cfg.json) {
@@ -237,12 +238,10 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
         Some(j) => @ctl.Results::from_json(j)
         None => {
           err_line(cfg.json, "no server results received")
-          conn.close()
           return 1
         }
       }
       if !expect_state(conn, @ctl.DISPLAY_RESULTS, cfg.json) {
-        conn.close()
         1
       } else {
         @wire.write_state(conn, @ctl.IPERF_DONE)
@@ -260,13 +259,20 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
             println(server_results.server_output_text)
           }
         }
-        conn.close()
         0
       }
     }
     code2
   })
   code
+}
+
+///|
+async fn connect_tcp(addr : @socket.Addr, timeout : Int32?) -> @socket.Tcp {
+  match timeout {
+    Some(ms) => @async.with_timeout(ms, () => @socket.Tcp::connect(addr))
+    None => @socket.Tcp::connect(addr)
+  }
 }
 
 ///|

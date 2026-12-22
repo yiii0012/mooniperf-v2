@@ -1,6 +1,6 @@
 ///|
 /// mooniperf CLI: an iperf3-compatible network throughput measurement tool.
-const USAGE : String = "Usage: mooniperf [-s | -c host] [options]\n\n  -s, --server           run in server mode\n  -1, --one-off          exit after one completed server test\n  -c, --client <host>    run in client mode, connecting to <host>\n  -p, --port <n>         server port to listen on/connect to (default 5201)\n  -t, --time <n>         time in seconds to transmit for (default 10)\n  -i, --interval <n>     seconds between periodic reports (default 1)\n  -P, --parallel <n>     number of parallel client streams (default 1)\n  -R, --reverse          reverse mode (server sends, client receives)\n  -u, --udp              use UDP rather than TCP\n  -b, --bitrate <n>[KMGT] target bitrate in bits/sec (UDP default 1M, 0 = unlimited; paces TCP too)\n  -l, --len <n>          length of buffer in bytes (TCP default 131072, UDP 8192)\n  -n, --bytes <n>        stop after n bytes\n  -k, --blockcount <n>   stop after n blocks\n  -O, --omit <n>         omit the first n seconds from results\n  -w, --window <n>       socket window size (accepted, not applied yet)\n  --get-server-output    receive the server's summary back (printed, or embedded in -J)\n  -J, --json             output in JSON format\n  -v, --version          show version information\n  -h, --help             show this message\n\nmooniperf is an iperf3-compatible tool written in pure MoonBit.\n"
+const USAGE : String = "Usage: mooniperf [-s | -c host] [options]\n\n  -s, --server           run in server mode\n  -1, --one-off          exit after one completed server test\n  -c, --client <host>    run in client mode, connecting to <host>\n  -p, --port <n>         server port to listen on/connect to (default 5201)\n  --connect-timeout <ms> time limit for opening a TCP connection\n  -t, --time <n>         time in seconds to transmit for (default 10)\n  -i, --interval <n>     seconds between periodic reports (default 1)\n  -P, --parallel <n>     number of parallel client streams (default 1)\n  -R, --reverse          reverse mode (server sends, client receives)\n  -u, --udp              use UDP rather than TCP\n  -b, --bitrate <n>[KMGT] target bitrate in bits/sec (UDP default 1M, 0 = unlimited; paces TCP too)\n  -l, --len <n>          length of buffer in bytes (TCP default 131072, UDP 8192)\n  -n, --bytes <n>        stop after n bytes\n  -k, --blockcount <n>   stop after n blocks\n  -O, --omit <n>         omit the first n seconds from results\n  -w, --window <n>       socket window size (accepted, not applied yet)\n  --get-server-output    receive the server's summary back (printed, or embedded in -J)\n  -J, --json             output in JSON format\n  -v, --version          show version information\n  -h, --help             show this message\n\nmooniperf is an iperf3-compatible tool written in pure MoonBit.\n"
 
 ///|
 /// Shared numeric core of the unit parsers. iperf3 scans these values with
@@ -172,6 +172,7 @@ async fn main {
   let mut client_mode = false
   let mut host = ""
   let mut port = 5201
+  let mut connect_timeout : Int32? = None
   let mut time = 10
   let mut interval = 1.0
   let mut parallel = 1
@@ -219,6 +220,14 @@ async fn main {
           i = ni
         }
         None => bad = Some("\{a} requires a number")
+      }
+    } else if a == "--connect-timeout" {
+      match next_int(args, i) {
+        Some((v, ni)) if v > 0 => {
+          connect_timeout = Some(v)
+          i = ni
+        }
+        _ => bad = Some("--connect-timeout requires positive milliseconds")
       }
     } else if a == "-t" || a == "--time" {
       match next_int(args, i) {
@@ -332,6 +341,9 @@ async fn main {
     @env.exit(fail(json, "port (-p) must be between 1 and 65535"))
   }
   if server_mode {
+    if connect_timeout is Some(_) {
+      @env.exit(fail(json, "--connect-timeout requires client mode (-c)"))
+    }
     @env.exit(@server.run_server(port, one_off~))
   }
   if one_off {
@@ -401,7 +413,7 @@ async fn main {
     get_server_output,
     json,
   }
-  let code = @client.run_client(cfg) catch {
+  let code = @client.run_client(cfg, connect_timeout?) catch {
     error => fail(json, "\{error}")
   }
   @env.exit(code)
