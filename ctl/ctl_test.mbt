@@ -439,3 +439,11 @@ test "bitrate resolution mirrors iperf3 defaults and -b 0 semantics" {
   t.time = 5
   assert_eq(t.total_seconds(), 7)
 }
+///|
+test "UDP sender stamps unsigned sequence words with the negotiated width" {
+  let buf = FixedArray::make(16, b'\x00')
+  @ctl.stamp_datagram(buf, 1250L, 2147483649L)
+  assert_eq(@ctl.decode_datagram_buffer(buf, 12, false), Some((1, 250000, 2147483649L)))
+  @ctl.stamp_datagram(buf, 1250L, 4294967301L, counters64=true)
+  assert_eq(@ctl.decode_datagram_buffer(buf, 16, true), Some((1, 250000, 4294967301L)))
+}

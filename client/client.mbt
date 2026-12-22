@@ -79,7 +79,16 @@ priv struct IRecord {
 
 ///|
 /// Run a client test; returns the process exit code.
-pub async fn run_client(cfg : ClientConfig, connect_timeout? : Int32) -> Int32 {
+pub async fn run_client(
+  cfg : ClientConfig,
+  connect_timeout? : Int32,
+  udp_counters_64bit? : Bool = false,
+) -> Int32 {
+  let blksize = effective_blksize(cfg)
+  if udp_counters_64bit && (!cfg.udp || blksize < @ctl.DATAGRAM_HEADER_SIZE_64) {
+    err_line(cfg.json, "64-bit counters require UDP and at least 16 bytes per datagram")
+    return 1
+  }
   if !cfg.json {
     println("Connecting to host \{cfg.host}, port \{cfg.port}")
   }
@@ -95,12 +104,14 @@ pub async fn run_client(cfg : ClientConfig, connect_timeout? : Int32) -> Int32 {
   defer conn.close()
   let cookie = @ctl.new_cookie()
   @wire.write_cookie(conn, cookie)
-  let blksize = effective_blksize(cfg)
   // PARAM_EXCHANGE: answer with our parameters.
   if !expect_state(conn, @ctl.PARAM_EXCHANGE, cfg.json) {
     return 1
   }
   let params = build_params(cfg, blksize)
+  if udp_counters_64bit {
+    params.udp_counters_64bit = 1
+  }
   @wire.write_json_msg(conn, params.to_json())
   // CREATE_STREAMS: open the data connections.
   if !expect_state(conn, @ctl.CREATE_STREAMS, cfg.json) {
@@ -193,6 +204,7 @@ pub async fn run_client(cfg : ClientConfig, connect_timeout? : Int32) -> Int32 {
               deadline,
               cfg.num_bytes,
               cfg.blockcount,
+              udp_counters_64bit,
             )
           }
         None => ()
@@ -564,6 +576,7 @@ fn spawn_udp_sender(
   deadline : Int64,
   byte_limit : Int64,
   block_limit : Int64,
+  counters64 : Bool,
 ) -> Unit {
   g.spawn_bg(
     () => {
@@ -593,7 +606,7 @@ fn spawn_udp_sender(
             stream.finished_at = Some(now)
             return
           }
-          @ctl.stamp_datagram(buf, now, sequence + 1L)
+          @ctl.stamp_datagram(buf, now, sequence + 1L, counters64~)
           let ok = try {
             ds.sendto(Bytes::from_array(buf), dst)
             true

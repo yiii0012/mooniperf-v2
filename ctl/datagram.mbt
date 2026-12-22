@@ -188,7 +188,7 @@ fn[B : DatagramBytes] decode_datagram(
   let pcount = if counters64 {
     (low.to_int64() << 32) | (datagram_word(buf, 12).to_int64() & 0xFFFFFFFFL)
   } else {
-    low.to_int64()
+    low.to_int64() & 0xFFFFFFFFL
   }
   Some((sec, usec, pcount))
 }

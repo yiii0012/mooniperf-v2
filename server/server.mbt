@@ -45,6 +45,10 @@ fn TestStats::new() -> TestStats {
 fn validate_client_params(params : @ctl.Params) -> Bool {
   let max_parallel : Int32 = 128
   let max_seconds : Int32 = 86400
+  if params.udp && params.udp_counters_64bit > 0 &&
+    params.blocksize() < @ctl.DATAGRAM_HEADER_SIZE_64 {
+    return true
+  }
   if params.parallel < 1 || params.parallel > max_parallel {
     return true
   }
@@ -264,6 +268,7 @@ async fn handle_test(
             t0,
             deadline,
             blksize,
+            params.udp_counters_64bit > 0,
           )
         } else {
           spawn_udp_receiver(
@@ -271,7 +276,7 @@ async fn handle_test(
             st,
             udp,
             blksize,
-            params.udp_counters_64bit == 1,
+            params.udp_counters_64bit > 0,
             omit_end,
           )
         }
@@ -464,6 +469,7 @@ fn spawn_udp_sender(
   t0 : Int64,
   deadline : Int64,
   blksize : Int32,
+  counters64 : Bool,
 ) -> Unit {
   g.spawn_bg(
     () => {
@@ -484,7 +490,7 @@ fn spawn_udp_sender(
           if now >= deadline || st.frozen {
             break
           }
-          @ctl.stamp_datagram(buf, now, sequence + 1L)
+          @ctl.stamp_datagram(buf, now, sequence + 1L, counters64~)
           let ok = try {
             udp.sendto(Bytes::from_array(buf), peer)
             true

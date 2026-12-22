@@ -164,6 +164,7 @@ bash examples/loopback_demo.sh
 -P, --parallel <n>     并行数据连接数（TCP，默认 1；UDP 单流）
 -R, --reverse          反向模式，由服务器发送数据
 -u, --udp              使用 UDP
+--udp-counters-64bit   使用 64 位 UDP 包序号，适合长时高速测试
 -b, --bitrate <n>[KMGT] 目标速率 bits/s（UDP 默认同 iperf3 UDP_RATE = 1024^2，
                         `-b 0` 不限速；TCP 同样生效；后缀为十进制倍率，
                         支持小数，如 `-b 1.5M`）

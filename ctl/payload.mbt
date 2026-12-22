@@ -9,19 +9,21 @@ pub fn make_payload(blksize : Int32) -> Bytes {
 }
 
 ///|
-/// Patch the 12-byte datagram header into a send buffer (32-bit counters).
-/// `now_ms` is a millisecond timestamp; `pcount` is the datagram sequence
-/// number. Both are split into the iperf3 wire format (sec, usec, pcount as
-/// 32-bit big-endian words).
+/// Patch the negotiated iperf3 UDP header into a send buffer.
 pub fn stamp_datagram(
   buf : FixedArray[Byte],
   now_ms : Int64,
   pcount : Int64,
+  counters64? : Bool = false,
 ) -> Unit {
   let sec = (now_ms / 1000L).to_int()
   let usec = (now_ms % 1000L * 1000L).to_int()
   put_u32_be(buf, 0, sec)
   put_u32_be(buf, 4, usec)
-  put_u32_be(buf, 8, pcount.to_int())
+  if counters64 {
+    put_u64_be(buf, 8, pcount)
+  } else {
+    put_u32_be(buf, 8, pcount.to_int())
+  }
   ()
 }
