@@ -269,11 +269,12 @@ async fn handle_test(
         }
       }
     } else {
+      let pattern = if params.reverse { @ctl.make_payload(blksize) } else { b"" }
       for index in 0..<streams.length() {
         let id = @ctl.stream_id(index + 1)
         let c = streams[index]
         if params.reverse {
-          spawn_tcp_sender(g, st, c, id, deadline, blksize)
+          spawn_tcp_sender(g, st, c, id, deadline, pattern)
         } else {
           spawn_tcp_receiver(g, st, c, id, blksize)
         }
@@ -376,11 +377,11 @@ fn spawn_tcp_sender(
   c : @socket.Tcp,
   id : Int32,
   deadline : Int64,
-  blksize : Int32,
+  pattern : Bytes,
 ) -> Unit {
   g.spawn_bg(
     () => {
-      let pattern = @ctl.make_payload(blksize)
+      let blksize = pattern.length().to_int64()
       let counts = st.streams[id]
       while true {
         let now = @async.now()
@@ -391,7 +392,7 @@ fn spawn_tcp_sender(
         if st.frozen {
           break
         }
-        counts.record(now, blksize.to_int64(), 0L)
+        counts.record(now, blksize, 0L)
       }
       st.done[id] = true
     },

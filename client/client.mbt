@@ -198,6 +198,7 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
         None => ()
       }
     } else {
+      let pattern = if cfg.reverse { b"" } else { @ctl.make_payload(blksize) }
       let mut i = 0
       while i < streams.length() {
         let c = streams[i]
@@ -211,7 +212,7 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
             c,
             t0,
             deadline,
-            blksize,
+            pattern,
             stream_limit(cfg.num_bytes, streams.length(), i),
             stream_limit(cfg.blockcount, streams.length(), i),
             br,
@@ -471,14 +472,14 @@ fn spawn_tcp_sender(
   c : @socket.Tcp,
   t0 : Int64,
   deadline : Int64,
-  blksize : Int32,
+  pattern : Bytes,
   byte_limit : Int64?,
   block_limit : Int64?,
   bitrate : Int64,
 ) -> Unit {
   g.spawn_bg(
     () => {
-      let pattern = @ctl.make_payload(blksize)
+      let blksize = pattern.length()
       let counts = stream.counts
       while true {
         let now = @async.now()
