@@ -143,3 +143,10 @@ test "post-omit jitter starts fresh without resetting UDP sequence numbers" {
   assert_eq(r.cnt_error, 0L)
   assert_eq(r.packet_count, 3L)
 }
+///|
+test "pacing wait reaches the next block without sleeping past the test" {
+  assert_eq(@stats.pacing_wait_ms(64L, 1L, 62.5, 500L), 61)
+  assert_eq(@stats.pacing_wait_ms(64L, 1L, 62.5, 2L), 2)
+  assert_eq(@stats.pacing_wait_ms(1L, 0L, 400.0, 500L), 100)
+  assert_eq(@stats.pacing_wait_ms(9L, 5L, 1.1, 500L), 1)
+}

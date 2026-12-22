@@ -461,9 +461,15 @@ fn spawn_udp_sender(
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'x')
       let counts = st.streams[1]
       let mut sequence = 0L
+      let interval = @stats.pacing_interval_ms(bitrate, blksize)
       while !st.frozen && @async.now() < deadline {
-        let elapsed = @async.now() - t0 + 1L
+        let now = @async.now()
+        let elapsed = now - t0 + 1L
         let target = @stats.target_datagrams(elapsed, bitrate, blksize)
+        if sequence >= target {
+          @async.sleep(@stats.pacing_wait_ms(elapsed, sequence, interval, deadline - now))
+          continue
+        }
         while sequence < target {
           let now = @async.now()
           if now >= deadline || st.frozen {

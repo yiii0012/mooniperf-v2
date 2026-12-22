@@ -481,6 +481,7 @@ fn spawn_tcp_sender(
     () => {
       let blksize = pattern.length()
       let counts = stream.counts
+      let interval = @stats.pacing_interval_ms(bitrate, blksize)
       while true {
         let now = @async.now()
         if now >= deadline {
@@ -499,9 +500,11 @@ fn spawn_tcp_sender(
           break
         }
         if bitrate > 0L {
-          let target = @stats.target_datagrams(now - t0 + 1L, bitrate, blksize)
-          if counts.warmup_packets + counts.packets >= target {
-            @async.sleep(1)
+          let elapsed = now - t0 + 1L
+          let target = @stats.target_datagrams(elapsed, bitrate, blksize)
+          let sent = counts.warmup_packets + counts.packets
+          if sent >= target {
+            @async.sleep(@stats.pacing_wait_ms(elapsed, sent, interval, deadline - now))
             continue
           }
         }
@@ -561,12 +564,18 @@ fn spawn_udp_sender(
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'x')
       let counts = stream.counts
       let mut sequence = 0L
+      let interval = @stats.pacing_interval_ms(bitrate, blksize)
       while @async.now() < deadline {
-        let elapsed = @async.now() - t0 + 1L
+        let now = @async.now()
+        let elapsed = now - t0 + 1L
         let target = if bitrate > 0L {
           @stats.target_datagrams(elapsed, bitrate, blksize)
         } else {
           sequence + 1048576L
+        }
+        if sequence >= target {
+          @async.sleep(@stats.pacing_wait_ms(elapsed, sequence, interval, deadline - now))
+          continue
         }
         while sequence < target {
           let now = @async.now()

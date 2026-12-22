@@ -122,3 +122,17 @@ pub fn pacing_interval_ms(bitrate : Int64, datagram_size : Int32) -> Double {
   }
   datagram_size.to_double() * 8.0 * 1000.0 / bitrate.to_double()
 }
+
+///|
+/// Sleep until the next paced block is due, with a bounded wait so a sender
+/// periodically rechecks the clock and the measurement deadline.
+pub fn pacing_wait_ms(
+  elapsed : Int64,
+  sent : Int64,
+  interval : Double,
+  remaining : Int64,
+) -> Int32 {
+  let next = ((sent.to_double() + 1.0) * interval).ceil()
+  let wait = (next - elapsed.to_double()).clamp(min=1.0, max=100.0).to_int64()
+  wait.min(remaining).max(1L).to_int()
+}
