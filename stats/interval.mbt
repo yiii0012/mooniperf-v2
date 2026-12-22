@@ -48,6 +48,22 @@ pub fn TransferCounter::record(
 }
 
 ///|
+/// Start a new pacing schedule at the measurement boundary so delayed
+/// warm-up transfers cannot grant credit to the measured phase.
+pub fn TransferCounter::pacing_window(
+  self : TransferCounter,
+  started : Int64,
+  now : Int64,
+  deadline : Int64,
+) -> (Int64, Int64, Int64) {
+  if now < self.measurement_start {
+    (now - started + 1L, self.warmup_packets, self.measurement_start.min(deadline))
+  } else {
+    (now - self.measurement_start + 1L, self.packets, deadline)
+  }
+}
+
+///|
 /// A point-in-time counter snapshot (monotonic-ish clock in ms).
 pub(all) struct Snapshot {
   t_ms : Int64

@@ -479,15 +479,15 @@ fn spawn_udp_sender(
       let interval = @stats.pacing_interval_ms(bitrate, blksize)
       while !st.frozen && @async.now() < deadline {
         let now = @async.now()
-        let elapsed = now - t0 + 1L
-        let target = @stats.target_datagrams(elapsed, bitrate, blksize)
-        if sequence >= target {
-          @async.sleep(@stats.pacing_wait_ms(elapsed, sequence, interval, deadline - now))
+        let (elapsed, sent, phase_end) = counts.pacing_window(t0, now, deadline)
+        let mut batch = @stats.target_datagrams(elapsed, bitrate, blksize) - sent
+        if batch <= 0L {
+          @async.sleep(@stats.pacing_wait_ms(elapsed, sent, interval, phase_end - now))
           continue
         }
-        while sequence < target {
+        while batch > 0L {
           let now = @async.now()
-          if now >= deadline || st.frozen {
+          if now >= phase_end || st.frozen {
             break
           }
           @ctl.stamp_datagram(buf, now, sequence + 1L, counters64~)
@@ -501,6 +501,7 @@ fn spawn_udp_sender(
             break
           }
           sequence += 1L
+          batch -= 1L
           counts.record(now, blksize.to_int64(), 1L)
         }
         @async.sleep(1)

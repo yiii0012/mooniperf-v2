@@ -150,3 +150,12 @@ test "pacing wait reaches the next block without sleeping past the test" {
   assert_eq(@stats.pacing_wait_ms(1L, 0L, 400.0, 500L), 100)
   assert_eq(@stats.pacing_wait_ms(9L, 5L, 1.1, 500L), 1)
 }
+///|
+test "pacing discards warm-up credit at the measurement boundary" {
+  let counts = @stats.TransferCounter::new(1000L)
+  counts.record(980L, 8000L, 8L)
+  assert_eq(counts.pacing_window(0L, 999L, 2000L), (1000L, 8L, 1000L))
+  assert_eq(counts.pacing_window(0L, 1000L, 2000L), (1L, 0L, 2000L))
+  counts.record(1005L, 1000L, 1L)
+  assert_eq(counts.pacing_window(0L, 1005L, 2000L), (6L, 1L, 2000L))
+}
