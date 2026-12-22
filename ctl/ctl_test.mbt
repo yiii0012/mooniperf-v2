@@ -214,6 +214,12 @@ test "datagram header codec (12- and 16-byte variants)" {
   }
   // Short payloads decode to None instead of panicking.
   assert_true(@ctl.decode_datagram_header(b"\x00\x00", false) is None)
+  let receive_buffer = FixedArray::make(64, b'\x00')
+  for index in 0..<h64.length() {
+    receive_buffer[index] = h64[index]
+  }
+  assert_eq(@ctl.decode_datagram_buffer(receive_buffer, 16, true), Some((1700000000, 1, 99_999_999_999L)))
+  assert_eq(@ctl.decode_datagram_buffer(receive_buffer, 15, true), None)
 }
 
 ///|

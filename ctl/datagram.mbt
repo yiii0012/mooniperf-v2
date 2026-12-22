@@ -130,20 +130,65 @@ pub fn decode_datagram_header(
   b : Bytes,
   counters64 : Bool,
 ) -> (Int32, Int32, Int64)? {
+  decode_datagram(b, b.length(), counters64)
+}
+
+///|
+/// Decode directly from the socket's reusable receive buffer.
+pub fn decode_datagram_buffer(
+  buf : FixedArray[Byte],
+  received : Int32,
+  counters64 : Bool,
+) -> (Int32, Int32, Int64)? {
+  decode_datagram(buf, received.min(buf.length()), counters64)
+}
+
+///|
+pub fn is_udp_connect_buffer(buf : FixedArray[Byte], received : Int32) -> Bool {
+  received.min(buf.length()) >= 4 &&
+  datagram_word(buf, 0) is (0x36373839 | 0x39383736 | 123456789 | 0x15CD5B07)
+}
+
+///|
+priv trait DatagramBytes {
+  at(Self, Int32) -> Byte
+}
+
+///|
+impl DatagramBytes for Bytes with at(self, index) { self[index] }
+
+///|
+impl DatagramBytes for FixedArray[Byte] with at(self, index) { self[index] }
+
+///|
+fn[B : DatagramBytes] datagram_word(buf : B, offset : Int32) -> Int32 {
+  (buf.at(offset).to_int() << 24) |
+  (buf.at(offset + 1).to_int() << 16) |
+  (buf.at(offset + 2).to_int() << 8) |
+  buf.at(offset + 3).to_int()
+}
+
+///|
+fn[B : DatagramBytes] decode_datagram(
+  buf : B,
+  received : Int32,
+  counters64 : Bool,
+) -> (Int32, Int32, Int64)? {
   let need = if counters64 {
     DATAGRAM_HEADER_SIZE_64
   } else {
     DATAGRAM_HEADER_SIZE
   }
-  if b.length() < need {
+  if received < need {
     return None
   }
-  let sec = get_u32_be(b, 0)
-  let usec = get_u32_be(b, 4)
+  let sec = datagram_word(buf, 0)
+  let usec = datagram_word(buf, 4)
+  let low = datagram_word(buf, 8)
   let pcount = if counters64 {
-    get_u64_be(b, 8)
+    (low.to_int64() << 32) | (datagram_word(buf, 12).to_int64() & 0xFFFFFFFFL)
   } else {
-    get_u32_be(b, 8).to_int64()
+    low.to_int64()
   }
   Some((sec, usec, pcount))
 }

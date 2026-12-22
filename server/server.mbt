@@ -415,25 +415,19 @@ fn spawn_udp_receiver(
       let rcv = st.udp
       let counts = st.streams[1]
       let buf : FixedArray[Byte] = FixedArray::make(blksize, b'\x00')
-      let hdr_len = if counters64 {
-        @ctl.DATAGRAM_HEADER_SIZE_64
-      } else {
-        @ctl.DATAGRAM_HEADER_SIZE
-      }
       while true {
         let (n, from) = udp.recvfrom(buf, max_len=blksize)
         let now = @async.now()
         if n <= 0 || st.frozen {
           break
         }
-        if n >= 4 && @ctl.is_udp_connect_msg(@wire.bytes_of(buf, 4)) {
+        if @ctl.is_udp_connect_buffer(buf, n) {
           // A reference client may announce additional UDP streams on this port.
           udp.sendto(@ctl.udp_connect_reply(), from) catch {
             _ => ()
           }
         } else {
-          let probe = @wire.bytes_of(buf, n.min(hdr_len))
-          match @ctl.decode_datagram_header(probe, counters64) {
+          match @ctl.decode_datagram_buffer(buf, n, counters64) {
             Some((sec, usec, pcount)) => {
               let sent_ms = sec.to_int64() * 1000L + (usec / 1000).to_int64()
               let transit = (now - sent_ms).to_double() / 1000.0
