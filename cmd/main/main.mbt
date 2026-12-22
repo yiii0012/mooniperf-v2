@@ -373,9 +373,9 @@ async fn main {
     @env.exit(fail(json, "UDP block size (-l) must be at most 65507 bytes"))
   }
   if udp && parallel > 1 {
-    println(
-      "note: UDP mode uses a single stream in v0.1; ignoring -P \{parallel}",
-    )
+    if !json {
+      println("note: UDP mode uses a single stream; ignoring -P \{parallel}")
+    }
     parallel = 1
   }
   let cfg : @client.ClientConfig = {
@@ -395,6 +395,8 @@ async fn main {
     get_server_output,
     json,
   }
-  let code = @client.run_client(cfg)
+  let code = @client.run_client(cfg) catch {
+    error => fail(json, "\{error}")
+  }
   @env.exit(code)
 }

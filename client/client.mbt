@@ -237,13 +237,15 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
         Some(j) => @ctl.Results::from_json(j)
         None => {
           err_line(cfg.json, "no server results received")
-          @ctl.Results::single(empty_stream())
+          conn.close()
+          return 1
         }
       }
       if !expect_state(conn, @ctl.DISPLAY_RESULTS, cfg.json) {
         conn.close()
         1
       } else {
+        @wire.write_state(conn, @ctl.IPERF_DONE)
         if cfg.json {
           println(
             build_json_report(cfg, st, intervals, server_results, seconds).stringify(),
@@ -258,7 +260,6 @@ pub async fn run_client(cfg : ClientConfig) -> Int32 {
             println(server_results.server_output_text)
           }
         }
-        @wire.write_state(conn, @ctl.IPERF_DONE)
         conn.close()
         0
       }
