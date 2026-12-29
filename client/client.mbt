@@ -4,14 +4,12 @@
 /// Data tasks update per-stream counters on the event loop. The reporter
 /// samples those counters and freezes the measurement before result exchange.
 ///
-/// Ordering note: the client closes its data sockets right *before* sending
-/// TEST_END. iperf3 closes them slightly later; closing first makes the
-/// receiver's final accounting deterministic (its EOF-driven final push
-/// lands before the result exchange) without breaking the protocol.
+/// Data I/O is scoped to the measurement task group. The control connection
+/// remains open through the result exchange.
 
 ///|
 /// Version string announced in parameters and reports.
-pub const VERSION : String = "mooniperf 0.1.10"
+pub const VERSION : String = "mooniperf 0.1.11"
 
 ///|
 pub(all) struct ClientConfig {
@@ -177,7 +175,7 @@ pub async fn run_client(
   // Effective send target: -b not given -> UDP 1 Mbit/s / TCP unlimited;
   // -b 0 -> unlimited; -b >0 paces both UDP and TCP.
   let br = send_bitrate(cfg.bandwidth, cfg.udp)
-  let code = @async.with_task_group(g => {
+  let (st, intervals, end_t) = @async.with_task_group(g => {
     // --- data tasks ---
     if cfg.udp {
       match udp_sock {
@@ -233,50 +231,50 @@ pub async fn run_client(
         i += 1
       }
     }
-    let (st, intervals, end_t) = reporter_loop(
-      live, cfg, t0, deadline, omit_end,
-    )
-    let seconds = (end_t - omit_end).max(0L).to_double() / 1000.0
-    // --- close data sockets, then TEST_END ---
+    reporter_loop(live, cfg, t0, deadline, omit_end)
+  })
+  let seconds = (end_t - omit_end).max(0L).to_double() / 1000.0
+  // The task group has joined its pending reads and writes. Close forward
+  // sockets to signal EOF; keep reverse receive sockets open until the peer
+  // processes TEST_END and finishes sending.
+  if !cfg.reverse {
     cleanup_streams(streams, udp_sock)
     data_closed = true
-    @wire.write_state(conn, @ctl.TEST_END)
-    // --- EXCHANGE_RESULTS: client sends its results first ---
-    let code2 = if !expect_state(conn, @ctl.EXCHANGE_RESULTS, cfg.json) {
-      1
-    } else {
-      @wire.write_json_msg(conn, client_results(cfg, st, seconds).to_json())
-      let server_results = match @wire.read_json_msg(conn) {
-        Some(j) => @ctl.Results::from_json(j)
-        None => {
-          err_line(cfg.json, "no server results received")
-          return 1
-        }
-      }
-      if !expect_state(conn, @ctl.DISPLAY_RESULTS, cfg.json) {
-        1
-      } else {
-        @wire.write_state(conn, @ctl.IPERF_DONE)
-        if cfg.json {
-          println(
-            build_json_report(cfg, st, intervals, server_results, seconds).stringify(),
-          )
-        } else {
-          print_final(cfg, st, server_results, seconds)
-          // --get-server-output: surface the server's own summary after
-          // ours, like iperf3 does (in -J mode it rides inside the report).
-          if cfg.get_server_output && server_results.server_output_text != "" {
-            println("")
-            println("Server output:")
-            println(server_results.server_output_text)
-          }
-        }
-        0
+  }
+  @wire.write_state(conn, @ctl.TEST_END)
+  // --- EXCHANGE_RESULTS: client sends its results first ---
+  if !expect_state(conn, @ctl.EXCHANGE_RESULTS, cfg.json) {
+    1
+  } else {
+    @wire.write_json_msg(conn, client_results(cfg, st, seconds).to_json())
+    let server_results = match @wire.read_json_msg(conn) {
+      Some(j) => @ctl.Results::from_json(j)
+      None => {
+        err_line(cfg.json, "no server results received")
+        return 1
       }
     }
-    code2
-  })
-  code
+    if !expect_state(conn, @ctl.DISPLAY_RESULTS, cfg.json) {
+      1
+    } else {
+      @wire.write_state(conn, @ctl.IPERF_DONE)
+      if cfg.json {
+        println(
+          build_json_report(cfg, st, intervals, server_results, seconds).stringify(),
+        )
+      } else {
+        print_final(cfg, st, server_results, seconds)
+        // --get-server-output: surface the server's own summary after
+        // ours, like iperf3 does (in -J mode it rides inside the report).
+        if cfg.get_server_output && server_results.server_output_text != "" {
+          println("")
+          println("Server output:")
+          println(server_results.server_output_text)
+        }
+      }
+      0
+    }
+  }
 }
 
 ///|
@@ -484,8 +482,8 @@ fn cleanup_streams(
 ///|
 /// TCP sender (forward mode): bulk writes until the deadline/limits, or
 /// time-driven block pacing when `-b > 0` is set (iperf3 paces TCP too).
-fn spawn_tcp_sender(
-  g : @async.TaskGroup[Int32],
+fn[T] spawn_tcp_sender(
+  g : @async.TaskGroup[T],
   stream : ClientStream,
   c : @socket.Tcp,
   t0 : Int64,
@@ -536,8 +534,8 @@ fn spawn_tcp_sender(
 }
 
 ///|
-fn spawn_tcp_receiver(
-  g : @async.TaskGroup[Int32],
+fn[T] spawn_tcp_receiver(
+  g : @async.TaskGroup[T],
   stream : ClientStream,
   c : @socket.Tcp,
   blksize : Int32,
@@ -564,8 +562,8 @@ fn spawn_tcp_receiver(
 ///|
 /// The wire sequence and pacing include all datagrams. Only the measured
 /// window consumes the byte/block quota or contributes to the result.
-fn spawn_udp_sender(
-  g : @async.TaskGroup[Int32],
+fn[T] spawn_udp_sender(
+  g : @async.TaskGroup[T],
   stream : ClientStream,
   ds : @socket.UdpServer,
   dst : @socket.Addr,
@@ -629,8 +627,8 @@ fn spawn_udp_sender(
 }
 
 ///|
-fn spawn_udp_receiver(
-  g : @async.TaskGroup[Int32],
+fn[T] spawn_udp_receiver(
+  g : @async.TaskGroup[T],
   stream : ClientStream,
   ds : @socket.UdpServer,
   blksize : Int32,
@@ -732,6 +730,7 @@ async fn reporter_loop(
   let records : Array[IRecord] = []
   let mut previous : Map[Int32, @stats.Snapshot] = Map([])
   let interval_ms = (cfg.interval * 1000.0).to_int64().max(1L)
+  let block_size = effective_blksize(cfg).to_int64()
   let mut start = t0
   let mut end = t0
   let mut finished = false
@@ -750,10 +749,13 @@ async fn reporter_loop(
       packets += stream.counts.packets
     }
     let all_done = completed == live.length()
+    // TCP reads can split or coalesce writes. Count complete blocks from the
+    // bytes received, while UDP keeps the datagram count directly.
+    let received_blocks = if cfg.udp { packets } else { bytes / block_size }
     let remote_limit_hit = cfg.reverse &&
       (
         (cfg.num_bytes > 0L && bytes >= cfg.num_bytes) ||
-        (cfg.blockcount > 0L && packets >= cfg.blockcount)
+        (cfg.blockcount > 0L && received_blocks >= cfg.blockcount)
       )
     end = if all_done { last_done.min(deadline) } else { now.min(deadline) }
     // Give forward writes already in flight a short time to finish before

@@ -206,9 +206,6 @@ bash examples/loopback_demo.sh
 
 ## 已知限制
 
-- `-R`（反向模式）：Windows 上与真实 iperf3 互操作或进行 mooniperf 自回环时，
-  TCP 和 UDP 均可能超时。已知的事件循环限制见
-  [docs/roadmap.md](docs/roadmap.md)。
 - **UDP 单流**：`-u` 与 `-P>1` 组合时客户端会忽略 `-P`（打印提示）。
   第三方 iperf3 客户端的 `-u -P>1`：多余流的握手会被应答、数据并入单流
   统计，但结果只回报一条流。多流 UDP 列入路线图。
@@ -228,6 +225,9 @@ bash scripts/interop.sh _build/native/debug/build/cmd/main/main "$(command -v ip
 
 # 验证 -O 的测量时长、字节数和区间，外加 iperf3 双向对照
 python3 scripts/omit_smoke.py _build/native/debug/build/cmd/main/main --reference "$(command -v iperf3)"
+
+# 验证反向 TCP、UDP、结果交换和服务端退出，可加 --reference /path/to/iperf3
+python3 scripts/reverse_smoke.py _build/native/debug/build/cmd/main/main
 ```
 
 包结构：

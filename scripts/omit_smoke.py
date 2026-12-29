@@ -8,14 +8,17 @@ import time
 from pathlib import Path
 
 
-def loopback(client, server, options):
+def loopback(client, server, options, *, one_off=False):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    server_args = [server, "-s", "-p", str(port)]
+    if one_off:
+        server_args.append("--one-off")
     with subprocess.Popen(
-        [server, "-s", "-p", str(port)],
+        server_args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=flags,
@@ -44,6 +47,8 @@ def loopback(client, server, options):
             report = json.loads(result.stdout)
             if "error" in report:
                 raise RuntimeError(report["error"])
+            if one_off and process.wait(timeout=5) != 0:
+                raise RuntimeError(f"one-off server exited {process.returncode}")
             return report
         finally:
             if process.poll() is None:

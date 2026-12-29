@@ -18,16 +18,11 @@ v0.1 已交付的能力见 [README](../README.md)。以下按优先级列出后�
    也是单测试模型，但 iperf3 有 `--json` 输出的异步 option）；后续引入
    连接级任务隔离。
 
-## v0.1.8 已交付
+## 反向模式
 
-- **`-R` 反向模式（TCP + UDP）**：协议状态机已按 iperf3 实现（服务器测得
-  `PARAM_EXCHANGE.reverse` 后由 `spawn_tcp_sender`/`spawn_udp_sender`
-  主动发送，客户端 `spawn_*_receiver` 接收），mooniperf↔mooniperf
-  自测通过。v0.1.8 在 CLI 层启用 `-R`。与真实 iperf3 的 `-R` 互操作
-  在 Windows 事件循环（moonbitlang/async 0.22.x）下存在两个已知边界
-  问题（已连接 UDP 套接字数据报不投递；多 socket 并发挂起读时控制连接
-  读事件不能唤醒事件循环）。v0.1.9 复测时，Windows 上的 mooniperf 自回环
-  也出现 TCP 和 UDP 反向测试超时。
+- `-R` 模式由服务端发送 TCP 或 UDP 数据。v0.1.11 客户端在进入 `TEST_END`
+  前等待数据任务退出，完成 `IPERF_DONE` 后关闭反向数据套接字。Windows 上
+  挂起的套接字读操作由任务组取消并回收。CI 检查三平台回环与 Linux 上的 iperf3 互操作。
 
 ## 更远
 

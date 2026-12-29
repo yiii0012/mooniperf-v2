@@ -7,8 +7,7 @@
 ///   3. accept data connections (cookie check, ACCESS_DENIED on mismatch),
 ///      or complete the UDP connect handshake for `-u`
 ///   4. send TEST_START, then TEST_RUNNING
-///   5. count bytes until the client sends TEST_END and closes its data
-///      sockets, then freeze the post-warm-up counters for result exchange
+///   5. count bytes until TEST_END, then freeze the post-warm-up counters
 ///   6. EXCHANGE_RESULTS: read client results JSON, then send our own
 ///   7. DISPLAY_RESULTS, wait for IPERF_DONE
 
@@ -247,8 +246,11 @@ async fn handle_test(
     // --- measured phase ---
     @wire.write_state(conn, @ctl.TEST_START)
     let t0 = @async.now()
-    let deadline = t0 + params.total_seconds().to_int64() * 1000L
     let omit_end = t0 + params.omit.to_int64() * 1000L
+    // The receiving client ends byte/block-limited reverse tests with TEST_END.
+    let receive_limit = params.reverse && (params.num > 0L || params.blockcount > 0L)
+    let seconds = if receive_limit { 86400 } else { params.time }
+    let deadline = omit_end + seconds.to_int64() * 1000L
     let st = TestStats::new()
     for index in 0..<nstreams {
       st.streams[@ctl.stream_id(index + 1)] = @stats.TransferCounter::new(
