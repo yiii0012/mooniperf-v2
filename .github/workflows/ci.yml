@@ -13,7 +13,7 @@ jobs:
       # Report every platform independently instead of cancelling the rest.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
 
