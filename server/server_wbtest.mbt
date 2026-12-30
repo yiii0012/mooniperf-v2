@@ -107,3 +107,47 @@ test "all_done: returns false when fewer streams than expected" {
   // Only 1 stream done but 4 expected.
   assert_false(st.all_done(4))
 }
+
+///|
+async test "reverse TCP peer can drain data before exchanging results" {
+  let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer listener.close()
+  let addr = listener.addr
+  let udp = @socket.UdpServer(addr)
+  defer udp.close()
+  @async.with_timeout(6000, () => {
+    @async.with_task_group(g => {
+      g.spawn_bg(() => {
+        let (conn, peer) = listener.accept()
+        assert_true(handle_test(conn, peer, listener, udp))
+      })
+      let ctrl = @socket.Tcp::connect(addr)
+      defer ctrl.close()
+      let cookie = @ctl.new_cookie()
+      @wire.write_cookie(ctrl, cookie)
+      assert_eq(@wire.read_state(ctrl), Some(@ctl.PARAM_EXCHANGE))
+      let params = @ctl.Params::default_params()
+      params.reverse = true
+      params.time = 1
+      @wire.write_json_msg(ctrl, params.to_json())
+      assert_eq(@wire.read_state(ctrl), Some(@ctl.CREATE_STREAMS))
+      let data = @socket.Tcp::connect(addr)
+      defer data.close()
+      @wire.write_cookie(data, cookie)
+      assert_eq(@wire.read_state(ctrl), Some(@ctl.TEST_START))
+      assert_eq(@wire.read_state(ctrl), Some(@ctl.TEST_RUNNING))
+      let buf : FixedArray[Byte] = FixedArray::make(65536, b'\x00')
+      assert_true(data.read(buf) > 0)
+      @wire.write_state(ctrl, @ctl.TEST_END)
+      // Some iperf3 peers still have a blocking read on this stream.
+      while data.read(buf) > 0 {
+        ()
+      }
+      assert_eq(@wire.read_state(ctrl), Some(@ctl.EXCHANGE_RESULTS))
+      @wire.write_json_msg(ctrl, @ctl.jobj([]))
+      assert_true(@wire.read_json_msg(ctrl) is Some(_))
+      assert_eq(@wire.read_state(ctrl), Some(@ctl.DISPLAY_RESULTS))
+      @wire.write_state(ctrl, @ctl.IPERF_DONE)
+    })
+  })
+}

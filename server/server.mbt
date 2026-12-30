@@ -173,8 +173,7 @@ async fn handle_test(
   // from deadlocking the server (documented limitation, see docs/roadmap.md).
   let nstreams = if params.udp { 1 } else { params.parallel }
   let q : @aqueue.Queue[SMsg] = @aqueue.Queue(kind=@aqueue.Kind::Unbounded)
-  let mut completed = false
-  let _ = @async.with_task_group(g => {
+  let udp_peer = @async.with_task_group(g => {
     // --- stream acquisition ---
     if params.udp {
       g.spawn_bg(
@@ -243,21 +242,24 @@ async fn handle_test(
         }
       }
     }
-    // --- measured phase ---
-    @wire.write_state(conn, @ctl.TEST_START)
-    let t0 = @async.now()
-    let omit_end = t0 + params.omit.to_int64() * 1000L
-    // The receiving client ends byte/block-limited reverse tests with TEST_END.
-    let receive_limit = params.reverse && (params.num > 0L || params.blockcount > 0L)
-    let seconds = if receive_limit { 86400 } else { params.time }
-    let deadline = omit_end + seconds.to_int64() * 1000L
-    let st = TestStats::new()
-    for index in 0..<nstreams {
-      st.streams[@ctl.stream_id(index + 1)] = @stats.TransferCounter::new(
-        omit_end,
-      )
-    }
-    @wire.write_state(conn, @ctl.TEST_RUNNING)
+    udp_peer
+  })
+  // --- measured phase ---
+  @wire.write_state(conn, @ctl.TEST_START)
+  let t0 = @async.now()
+  let omit_end = t0 + params.omit.to_int64() * 1000L
+  // The receiving client ends byte/block-limited reverse tests with TEST_END.
+  let receive_limit = params.reverse && (params.num > 0L || params.blockcount > 0L)
+  let seconds = if receive_limit { 86400 } else { params.time }
+  let deadline = omit_end + seconds.to_int64() * 1000L
+  let st = TestStats::new()
+  for index in 0..<nstreams {
+    st.streams[@ctl.stream_id(index + 1)] = @stats.TransferCounter::new(
+      omit_end,
+    )
+  }
+  @wire.write_state(conn, @ctl.TEST_RUNNING)
+  let measure_result = @async.with_task_group(g => {
     if params.udp {
       if udp_peer is Some(peer2) {
         if params.reverse {
@@ -315,7 +317,7 @@ async fn handle_test(
       }
     }
     if !ok {
-      return
+      return None
     }
     let test_end = @async.now()
     let measured_end = if params.reverse {
@@ -324,9 +326,9 @@ async fn handle_test(
       test_end
     }
     let seconds = (measured_end - omit_end).max(0L).to_double() / 1000.0
-    // Let TCP drain already queued data. UDP has no EOF; freeze its receive
-    // counters at TEST_END instead of including the control wait in the rate.
-    if !params.udp && test_end >= omit_end {
+    // Let forward TCP drain already queued data. Freeze reverse and UDP
+    // counters at TEST_END so the result exchange cannot inflate throughput.
+    if !params.reverse && !params.udp && test_end >= omit_end {
       let mut rounds = 0
       while rounds < 10 && !st.all_done(nstreams) {
         @async.sleep(50)
@@ -334,35 +336,41 @@ async fn handle_test(
       }
     }
     st.frozen = true
-    let summary = build_summary_text(params, st, seconds)
-    let server_text = if params.get_server_output > 0 { summary } else { "" }
-    // --- result exchange: server reads client results first, then sends
-    // its own (client does send_results -> get_results) ---
-    @wire.write_state(conn, @ctl.EXCHANGE_RESULTS)
-    // The peer validates our result ids against ITS stream ids, so take
-    // the id labels straight from the client's results JSON (in its stream
-    // order) instead of assuming our own numbering; fall back to iperf3's
-    // iperf_add_stream sequence when the peer sent no ids.
-    let peer_ids : Array[Int32] = match @wire.read_json_msg(conn) {
-      Some(j) => @ctl.Results::from_json(j).streams.map(fn(s) { s.id })
-      None => []
-    }
-    @wire.write_json_msg(
-      conn,
-      build_results(params, st, seconds, peer_ids, server_text).to_json(),
-    )
-    @wire.write_state(conn, @ctl.DISPLAY_RESULTS)
-    println(summary)
-    // Client closes the data sockets around now; IPERF_DONE follows.
-    completed = @wire.read_state(conn) == Some(@ctl.IPERF_DONE)
-    g.return_immediately(())
+    Some(seconds)
   })
-  completed
+  guard measure_result is Some(seconds) else { return false }
+  // A reverse TCP peer may still be draining the data connection before
+  // replying on the control socket. Signal EOF after joining the senders.
+  if params.reverse && !params.udp {
+    for stream in streams {
+      stream.close()
+    }
+  }
+  let summary = build_summary_text(params, st, seconds)
+  let server_text = if params.get_server_output > 0 { summary } else { "" }
+  // --- result exchange: server reads client results first, then sends
+  // its own (client does send_results -> get_results) ---
+  @wire.write_state(conn, @ctl.EXCHANGE_RESULTS)
+  // The peer validates our result ids against ITS stream ids, so take
+  // the id labels straight from the client's results JSON (in its stream
+  // order) instead of assuming our own numbering; fall back to iperf3's
+  // iperf_add_stream sequence when the peer sent no ids.
+  let peer_ids : Array[Int32] = match @wire.read_json_msg(conn) {
+    Some(j) => @ctl.Results::from_json(j).streams.map(fn(s) { s.id })
+    None => []
+  }
+  @wire.write_json_msg(
+    conn,
+    build_results(params, st, seconds, peer_ids, server_text).to_json(),
+  )
+  @wire.write_state(conn, @ctl.DISPLAY_RESULTS)
+  println(summary)
+  @wire.read_state(conn) == Some(@ctl.IPERF_DONE)
 }
 
 ///|
-fn spawn_tcp_receiver(
-  g : @async.TaskGroup[Unit],
+fn[T] spawn_tcp_receiver(
+  g : @async.TaskGroup[T],
   st : TestStats,
   c : @socket.Tcp,
   id : Int32,
@@ -387,8 +395,8 @@ fn spawn_tcp_receiver(
 }
 
 ///|
-fn spawn_tcp_sender(
-  g : @async.TaskGroup[Unit],
+fn[T] spawn_tcp_sender(
+  g : @async.TaskGroup[T],
   st : TestStats,
   c : @socket.Tcp,
   id : Int32,
@@ -418,8 +426,8 @@ fn spawn_tcp_sender(
 }
 
 ///|
-fn spawn_udp_receiver(
-  g : @async.TaskGroup[Unit],
+fn[T] spawn_udp_receiver(
+  g : @async.TaskGroup[T],
   st : TestStats,
   udp : @socket.UdpServer,
   blksize : Int32,
@@ -462,8 +470,8 @@ fn spawn_udp_receiver(
 }
 
 ///|
-fn spawn_udp_sender(
-  g : @async.TaskGroup[Unit],
+fn[T] spawn_udp_sender(
+  g : @async.TaskGroup[T],
   st : TestStats,
   udp : @socket.UdpServer,
   peer : @socket.Addr,
